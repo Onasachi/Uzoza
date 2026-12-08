@@ -31,6 +31,7 @@ pub struct RailConfig {
     pub max_vaults_per_owner: u32,
     pub max_agents_per_vault: u32,
     pub max_receipts_per_vault: u32,
+    pub max_open_tabs_per_vault: u32,
     pub receipt_retention_blocks: u32,
 }
 
@@ -98,12 +99,13 @@ impl AdminService<'_> {
             max_vaults_per_owner: MAX_VAULTS_PER_OWNER as u32,
             max_agents_per_vault: MAX_AGENTS_PER_VAULT as u32,
             max_receipts_per_vault: MAX_RECEIPTS_PER_VAULT as u32,
+            max_open_tabs_per_vault: MAX_OPEN_TABS_PER_VAULT as u32,
             receipt_retention_blocks: RECEIPT_RETENTION_BLOCKS,
         }
     }
 
-    /// What the program owes all vault owners. Equals the program balance
-    /// whenever no payment is in flight.
+    /// What the program owes: all vault balances, reservations and provider
+    /// credits. Equals the program balance.
     #[export]
     pub fn total_owed(&self) -> u128 {
         self.state.borrow().total_owed()

@@ -29,6 +29,8 @@ pub const RECEIPT_RETENTION_BLOCKS: u32 = 28_800;
 pub const MAX_RECEIPTS_PER_VAULT: usize = 128;
 /// Receipts kept for `pay_direct`, across all payers.
 pub const MAX_DIRECT_RECEIPTS: usize = 4_096;
+/// Most tabs open on one vault at a time.
+pub const MAX_OPEN_TABS_PER_VAULT: usize = 16;
 
 /// Business errors returned to callers. A call that returns one of these
 /// makes no state change and moves no value.
@@ -85,8 +87,29 @@ pub enum RailError {
     InvalidPayee,
     /// The amount does not fit in what is left of the mandate's lifetime cap.
     LifetimeCapExceeded,
-    /// The vault still holds funds, reservations or payments in flight.
+    /// The vault still holds funds, open tabs or payments in flight.
     VaultNotEmpty,
+    /// No open tab with this id.
+    TabNotFound,
+    /// Only the tab's provider can draw from it.
+    NotTabProvider,
+    /// The tab's `expires_at` block has passed; it can only be closed.
+    TabExpired,
+    /// The tab terms are malformed: a zero limit or per-draw cap, a per-draw
+    /// cap above the limit or the mandate's per-payment cap, or an expiry in
+    /// the past or after the mandate's.
+    InvalidTab,
+    /// The draw is above the tab's per-draw cap.
+    PerDrawCapExceeded,
+    /// The draw does not fit in what is left of the tab.
+    TabLimitExceeded,
+    /// The vault already has the maximum number of open tabs.
+    TooManyTabs,
+    /// Only the vault owner, the agent that opened the tab or its provider
+    /// can close it before it expires; after that, anyone can.
+    TabCloseNotAllowed,
+    /// There are no credits to claim.
+    NoCredits,
 }
 
 pub type RailResult<T> = Result<T, RailError>;
@@ -170,6 +193,61 @@ pub struct Receipt {
     pub block: u32,
 }
 
+/// A metered tab: an amount reserved from a vault that one provider may
+/// draw from, call by call.
+#[sails_type]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabInfo {
+    pub vault_id: VaultId,
+    /// The vault owner or the agent key that opened it.
+    pub opener: ActorId,
+    pub provider: ActorId,
+    /// Most the provider can draw in total.
+    pub limit: u128,
+    /// Most a single draw can take.
+    pub per_draw_cap: u128,
+    /// Total drawn so far.
+    pub drawn: u128,
+    /// Total paid out to the provider so far. `drawn - paid` is drawn but
+    /// not yet paid: it is paid once it reaches the existential deposit.
+    pub paid: u128,
+    pub opened_at: u32,
+    /// Block from which draws are refused and anyone can close the tab.
+    pub expires_at: u32,
+}
+
+impl TabInfo {
+    pub fn unsettled(&self) -> u128 {
+        self.drawn - self.paid
+    }
+
+    pub fn undrawn(&self) -> u128 {
+        self.limit - self.drawn
+    }
+
+    pub fn is_expired(&self, now: u32) -> bool {
+        now >= self.expires_at
+    }
+}
+
+/// How a closed tab's funds were split.
+#[sails_type]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabSettlement {
+    pub tab_id: TabId,
+    pub vault_id: VaultId,
+    pub provider: ActorId,
+    pub drawn: u128,
+    /// Undrawn amount, back in the vault's free balance.
+    pub returned_to_vault: u128,
+    /// Drawn but unpaid amount paid to the provider in this reply (only
+    /// when the provider itself closes and it is at least the existential
+    /// deposit).
+    pub paid_to_provider: u128,
+    /// Drawn but unpaid amount added to the provider's claimable credits.
+    pub credited_to_provider: u128,
+}
+
 /// The whole program state.
 pub struct RailState {
     pub admin: Option<ActorId>,
@@ -192,6 +270,12 @@ pub struct RailState {
     pub direct_receipts: VecDeque<Receipt>,
     /// Index of `direct_receipts` by payer and `call_ref`.
     pub direct_index: BTreeMap<(ActorId, H256), ReceiptId>,
+    pub next_tab_id: TabId,
+    pub tabs: BTreeMap<TabId, TabInfo>,
+    pub tabs_by_vault: BTreeMap<VaultId, BTreeSet<TabId>>,
+    /// Amounts drawn from closed tabs that were too small to pay out at the
+    /// time. Each provider claims its own; nobody else can move them.
+    pub credits: BTreeMap<ActorId, u128>,
 }
 
 /// Smallest and largest possible actor ids, for range scans over
@@ -215,6 +299,10 @@ impl RailState {
             pending_direct: BTreeSet::new(),
             direct_receipts: VecDeque::new(),
             direct_index: BTreeMap::new(),
+            next_tab_id: 1,
+            tabs: BTreeMap::new(),
+            tabs_by_vault: BTreeMap::new(),
+            credits: BTreeMap::new(),
         }
     }
 
@@ -253,14 +341,67 @@ impl RailState {
             .map(|((_, agent), _)| *agent)
     }
 
-    /// Sum of every vault's free and reserved balance: what the program owes
-    /// its owners. Must always equal the program's own balance whenever no
-    /// payment is in flight.
+    /// What the program owes: every vault's free and reserved balance plus
+    /// every provider's unclaimed credits. Must always equal the program's
+    /// own balance.
     pub fn total_owed(&self) -> u128 {
-        self.vaults
+        let vaults = self
+            .vaults
             .values()
             .map(|v| v.balance.saturating_add(v.reserved))
-            .fold(0u128, |acc, x| acc.saturating_add(x))
+            .fold(0u128, |acc, x| acc.saturating_add(x));
+        self.credits
+            .values()
+            .fold(vaults, |acc, x| acc.saturating_add(*x))
+    }
+
+    pub fn open_tab_count(&self, vault_id: VaultId) -> usize {
+        self.tabs_by_vault.get(&vault_id).map_or(0, |s| s.len())
+    }
+
+    /// Closes a tab: the undrawn amount goes back to the vault, and the
+    /// drawn but unpaid amount is paid to the provider in the reply if
+    /// `pay_provider_now` and it is at least the existential deposit, or
+    /// otherwise added to the provider's credits. Moves no value itself;
+    /// the caller sends `paid_to_provider` in its reply.
+    pub fn settle_tab(
+        &mut self,
+        tab_id: TabId,
+        pay_provider_now: bool,
+    ) -> RailResult<TabSettlement> {
+        let tab = self.tabs.remove(&tab_id).ok_or(RailError::TabNotFound)?;
+        if let Some(set) = self.tabs_by_vault.get_mut(&tab.vault_id) {
+            set.remove(&tab_id);
+            if set.is_empty() {
+                self.tabs_by_vault.remove(&tab.vault_id);
+            }
+        }
+        let undrawn = tab.undrawn();
+        let unsettled = tab.unsettled();
+        let vault = self
+            .vaults
+            .get_mut(&tab.vault_id)
+            .expect("a vault with open tabs cannot be closed");
+        vault.reserved -= undrawn + unsettled;
+        vault.balance += undrawn;
+        let pay_now = pay_provider_now && ensure_transferable(unsettled).is_ok();
+        let (paid_to_provider, credited_to_provider) = if pay_now {
+            (unsettled, 0)
+        } else {
+            (0, unsettled)
+        };
+        if credited_to_provider > 0 {
+            *self.credits.entry(tab.provider).or_default() += credited_to_provider;
+        }
+        Ok(TabSettlement {
+            tab_id,
+            vault_id: tab.vault_id,
+            provider: tab.provider,
+            drawn: tab.drawn,
+            returned_to_vault: undrawn,
+            paid_to_provider,
+            credited_to_provider,
+        })
     }
 
     /// Whether `call_ref` was used on `vault_id` within the retention window,
@@ -384,6 +525,7 @@ impl RailState {
                 self.vaults_by_owner.remove(&v.owner);
             }
         }
+        debug_assert_eq!(self.open_tab_count(vault_id), 0);
         let agents: Vec<ActorId> = self.agents_of(vault_id).collect();
         for agent in agents {
             self.mandates.remove(&(vault_id, agent));

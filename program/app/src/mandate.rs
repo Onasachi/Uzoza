@@ -15,9 +15,11 @@ pub enum MandateEvents {
         agent: ActorId,
         terms: MandateTerms,
     },
+    /// The mandate ended. Tabs the agent had open on the vault were closed.
     Revoked {
         vault_id: VaultId,
         agent: ActorId,
+        closed_tabs: Vec<TabSettlement>,
     },
 }
 
@@ -121,6 +123,21 @@ impl MandateRecord {
         Ok(())
     }
 
+    /// Counts a tab's `limit` against the period and lifetime budgets. The
+    /// per-payment cap applies to each draw instead.
+    pub fn reserve(&mut self, amount: u128, now: u32) -> RailResult<()> {
+        self.roll_period(now);
+        if amount > self.remaining_lifetime() {
+            return Err(RailError::LifetimeCapExceeded);
+        }
+        if amount > self.period_cap.saturating_sub(self.spent_in_period) {
+            return Err(RailError::PeriodBudgetExceeded);
+        }
+        self.spent_in_period += amount;
+        self.spent_total += amount;
+        Ok(())
+    }
+
     /// Gives back a spend that did not go through. Only the current period's
     /// budget is restored; a spend from an earlier period stays spent there.
     pub fn refund(&mut self, amount: u128, spent_at: u32) {
@@ -188,21 +205,39 @@ impl MandateService<'_> {
         Ok(())
     }
 
-    /// Ends `agent`'s access to `vault_id` immediately. Owner only. Never
+    /// Ends `agent`'s access to `vault_id` immediately and closes every tab
+    /// it opened on the vault: undrawn amounts return to the vault, drawn
+    /// but unpaid amounts become the providers' credits. Owner only. Never
     /// pausable.
     #[export(unwrap_result)]
     pub fn revoke(&mut self, vault_id: VaultId, agent: ActorId) -> Result<(), RailError> {
         let caller = Syscall::message_source();
         ensure_no_value()?;
-        {
+        let closed_tabs = {
             let mut s = self.state.borrow_mut();
             s.owned_vault_mut(vault_id, caller)?;
             if s.mandates.remove(&(vault_id, agent)).is_none() {
                 return Err(RailError::MandateNotFound);
             }
-        }
-        self.emit_event(MandateEvents::Revoked { vault_id, agent })
-            .expect("emit");
+            let tab_ids: Vec<TabId> = s
+                .tabs_by_vault
+                .get(&vault_id)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|id| s.tabs.get(id).is_some_and(|t| t.opener == agent))
+                .collect();
+            tab_ids
+                .into_iter()
+                .map(|id| s.settle_tab(id, false))
+                .collect::<RailResult<Vec<_>>>()?
+        };
+        self.emit_event(MandateEvents::Revoked {
+            vault_id,
+            agent,
+            closed_tabs,
+        })
+        .expect("emit");
         Ok(())
     }
 

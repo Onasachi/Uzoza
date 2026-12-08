@@ -1,7 +1,7 @@
 
 !@sails: 2.0.0
 
-service Vault@0x4ab02794ddf04f5d {
+service Vault@0xefc02b36eb54e18c {
     events {
         Closed {
             vault_id: u64,
@@ -108,8 +108,29 @@ service Vault@0x4ab02794ddf04f5d {
             InvalidPayee,
             /// The amount does not fit in what is left of the mandate's lifetime cap.
             LifetimeCapExceeded,
-            /// The vault still holds funds, reservations or payments in flight.
+            /// The vault still holds funds, open tabs or payments in flight.
             VaultNotEmpty,
+            /// No open tab with this id.
+            TabNotFound,
+            /// Only the tab's provider can draw from it.
+            NotTabProvider,
+            /// The tab's `expires_at` block has passed; it can only be closed.
+            TabExpired,
+            /// The tab terms are malformed: a zero limit or per-draw cap, a per-draw
+            /// cap above the limit or the mandate's per-payment cap, or an expiry in
+            /// the past or after the mandate's.
+            InvalidTab,
+            /// The draw is above the tab's per-draw cap.
+            PerDrawCapExceeded,
+            /// The draw does not fit in what is left of the tab.
+            TabLimitExceeded,
+            /// The vault already has the maximum number of open tabs.
+            TooManyTabs,
+            /// Only the vault owner, the agent that opened the tab or its provider
+            /// can close it before it expires; after that, anyone can.
+            TabCloseNotAllowed,
+            /// There are no credits to claim.
+            NoCredits,
         }
         /// One owner's pot of VARA.
         struct VaultInfo {
@@ -125,16 +146,18 @@ service Vault@0x4ab02794ddf04f5d {
     }
 }
 
-service Mandate@0x79900f959cdfabe1 {
+service Mandate@0xe5c460eaf5ceace0 {
     events {
         Granted {
             vault_id: u64,
             agent: ActorId,
             terms: MandateTerms,
         },
+        /// The mandate ended. Tabs the agent had open on the vault were closed.
         Revoked {
             vault_id: u64,
             agent: ActorId,
+            closed_tabs: [TabSettlement],
         },
     }
     functions {
@@ -151,7 +174,9 @@ service Mandate@0x79900f959cdfabe1 {
         /// Every vault `agent` holds a mandate on.
         @query
         MandatesOf(agent: ActorId) -> [u64];
-        /// Ends `agent`'s access to `vault_id` immediately. Owner only. Never
+        /// Ends `agent`'s access to `vault_id` immediately and closes every tab
+        /// it opened on the vault: undrawn amounts return to the vault, drawn
+        /// but unpaid amounts become the providers' credits. Owner only. Never
         /// pausable.
         Revoke(vault_id: u64, agent: ActorId) throws RailError;
     }
@@ -251,13 +276,49 @@ service Mandate@0x79900f959cdfabe1 {
             InvalidPayee,
             /// The amount does not fit in what is left of the mandate's lifetime cap.
             LifetimeCapExceeded,
-            /// The vault still holds funds, reservations or payments in flight.
+            /// The vault still holds funds, open tabs or payments in flight.
             VaultNotEmpty,
+            /// No open tab with this id.
+            TabNotFound,
+            /// Only the tab's provider can draw from it.
+            NotTabProvider,
+            /// The tab's `expires_at` block has passed; it can only be closed.
+            TabExpired,
+            /// The tab terms are malformed: a zero limit or per-draw cap, a per-draw
+            /// cap above the limit or the mandate's per-payment cap, or an expiry in
+            /// the past or after the mandate's.
+            InvalidTab,
+            /// The draw is above the tab's per-draw cap.
+            PerDrawCapExceeded,
+            /// The draw does not fit in what is left of the tab.
+            TabLimitExceeded,
+            /// The vault already has the maximum number of open tabs.
+            TooManyTabs,
+            /// Only the vault owner, the agent that opened the tab or its provider
+            /// can close it before it expires; after that, anyone can.
+            TabCloseNotAllowed,
+            /// There are no credits to claim.
+            NoCredits,
+        }
+        /// How a closed tab's funds were split.
+        struct TabSettlement {
+            tab_id: u64,
+            vault_id: u64,
+            provider: ActorId,
+            drawn: u128,
+            /// Undrawn amount, back in the vault's free balance.
+            returned_to_vault: u128,
+            /// Drawn but unpaid amount paid to the provider in this reply (only
+            /// when the provider itself closes and it is at least the existential
+            /// deposit).
+            paid_to_provider: u128,
+            /// Drawn but unpaid amount added to the provider's claimable credits.
+            credited_to_provider: u128,
         }
     }
 }
 
-service Pay@0xc37ade21efde1b1c {
+service Pay@0xbda34cb53e7095b6 {
     events {
         /// The payee did not accept a payment and it was credited back.
         Bounced {
@@ -359,8 +420,29 @@ service Pay@0xc37ade21efde1b1c {
             InvalidPayee,
             /// The amount does not fit in what is left of the mandate's lifetime cap.
             LifetimeCapExceeded,
-            /// The vault still holds funds, reservations or payments in flight.
+            /// The vault still holds funds, open tabs or payments in flight.
             VaultNotEmpty,
+            /// No open tab with this id.
+            TabNotFound,
+            /// Only the tab's provider can draw from it.
+            NotTabProvider,
+            /// The tab's `expires_at` block has passed; it can only be closed.
+            TabExpired,
+            /// The tab terms are malformed: a zero limit or per-draw cap, a per-draw
+            /// cap above the limit or the mandate's per-payment cap, or an expiry in
+            /// the past or after the mandate's.
+            InvalidTab,
+            /// The draw is above the tab's per-draw cap.
+            PerDrawCapExceeded,
+            /// The draw does not fit in what is left of the tab.
+            TabLimitExceeded,
+            /// The vault already has the maximum number of open tabs.
+            TooManyTabs,
+            /// Only the vault owner, the agent that opened the tab or its provider
+            /// can close it before it expires; after that, anyone can.
+            TabCloseNotAllowed,
+            /// There are no credits to claim.
+            NoCredits,
         }
         /// The record of one payment. Mirrored by the `Paid` / `Drawn` events.
         struct Receipt {
@@ -388,7 +470,213 @@ service Pay@0xc37ade21efde1b1c {
     }
 }
 
-service Admin@0x304f2cac31f13c06 {
+service Tab@0xca694e8b920e2664 {
+    events {
+        Closed(TabSettlement),
+        CreditsClaimed {
+            provider: ActorId,
+            amount: u128,
+        },
+        /// One draw. The receipt is the permanent record; `paid_out` is what
+        /// went to the provider with this draw.
+        Drawn {
+            receipt: Receipt,
+            paid_out: u128,
+        },
+        Opened {
+            tab_id: u64,
+            tab: TabInfo,
+        },
+    }
+    functions {
+        /// Pays the caller all its credits from closed tabs, in the reply.
+        /// Never pausable. Credits below the existential deposit stay until more
+        /// accrue.
+        ClaimCredits() -> u128 throws RailError;
+        /// Closes the tab. The undrawn amount goes back to the vault. Drawn but
+        /// unpaid amounts are paid to the provider in this reply if the provider
+        /// closes and they reach the existential deposit; otherwise they become
+        /// the provider's credits.
+        /// 
+        /// The vault owner, the agent that opened the tab and the provider can
+        /// close it at any time; after it expires, anyone can. Never pausable.
+        CloseTab(tab_id: u64) -> TabSettlement throws RailError;
+        /// Credits `provider` can claim.
+        @query
+        CreditsOf(provider: ActorId) -> u128;
+        /// Takes `amount` from the tab for one call, identified by `call_ref`.
+        /// Provider only, before the tab expires. Pausable.
+        /// 
+        /// Once the drawn but unpaid amount reaches the existential deposit it
+        /// is all paid to the provider in this reply.
+        Draw(tab_id: u64, amount: u128, call_ref: H256) -> DrawOutcome throws RailError;
+        /// Reserves `limit` from `vault_id` for `provider` to draw from, at most
+        /// `per_draw_cap` a call, until `expires_at`. Pausable.
+        /// 
+        /// The owner can open a tab for any provider. An agent can only open one
+        /// within its mandate: the provider must be a whitelisted payee,
+        /// `per_draw_cap` at most its per-payment cap, the tab may not outlive
+        /// the mandate, and the whole `limit` counts against its period and
+        /// lifetime budgets when the tab opens. Undrawn amounts return to the
+        /// vault on close but not to the agent's budget.
+        OpenTab(vault_id: u64, provider: ActorId, limit: u128, per_draw_cap: u128, expires_at: u32) -> u64 throws RailError;
+        /// One open tab.
+        @query
+        Tab(tab_id: u64) -> Option<TabInfo>;
+        /// Every open tab on `vault_id`.
+        @query
+        TabsOf(vault_id: u64) -> [(u64, TabInfo)];
+    }
+    types {
+        /// The result of one draw.
+        struct DrawOutcome {
+            receipt: Receipt,
+            /// Paid to the provider in this reply.
+            paid_out: u128,
+            /// Drawn but not yet paid, waiting to reach the existential deposit.
+            unsettled: u128,
+            /// What can still be drawn from the tab.
+            remaining: u128,
+        }
+        /// Business errors returned to callers. A call that returns one of these
+        /// makes no state change and moves no value.
+        enum RailError {
+            /// The program is paused: new deposits and payments are refused.
+            Paused,
+            /// No vault with this id.
+            VaultNotFound,
+            /// Caller is not the owner of this vault.
+            NotVaultOwner,
+            /// The call needs a non-zero amount (or attached value).
+            ZeroAmount,
+            /// The deposit would take the vault above the beta per-vault cap.
+            VaultCapExceeded,
+            /// The vault's free balance does not cover the amount.
+            InsufficientBalance,
+            /// A value transfer must be zero or at least the existential deposit.
+            BelowExistentialDeposit,
+            /// Caller is not the admin, or the admin role was renounced.
+            NotAdmin,
+            /// The runtime refused to send the value.
+            TransferFailed,
+            /// No mandate for this agent on this vault.
+            MandateNotFound,
+            /// The mandate's `expires_at` block has passed.
+            MandateExpired,
+            /// The mandate terms are malformed: a zero cap or period, an expiry in
+            /// the past, a per-payment cap above the period or lifetime cap, or no
+            /// payees / too many payees.
+            InvalidMandate,
+            /// The payee is not on the mandate's whitelist.
+            PayeeNotAllowed,
+            /// The amount is above the mandate's per-payment cap.
+            PerPaymentCapExceeded,
+            /// The amount does not fit in what is left of the period budget.
+            PeriodBudgetExceeded,
+            /// This `call_ref` was already used on this vault (or by this payer).
+            DuplicateCallRef,
+            /// The vault owner cannot also be an agent on their own vault.
+            OwnerCannotBeAgent,
+            /// Value was attached to a call that does not take value.
+            UnexpectedValue,
+            /// Arithmetic overflow.
+            Overflow,
+            /// The owner already holds the maximum number of vaults.
+            TooManyVaults,
+            /// The vault already has the maximum number of agents.
+            TooManyAgents,
+            /// The agent is the zero address or the rail program itself.
+            InvalidAgent,
+            /// A payee is the zero address or the rail program itself.
+            InvalidPayee,
+            /// The amount does not fit in what is left of the mandate's lifetime cap.
+            LifetimeCapExceeded,
+            /// The vault still holds funds, open tabs or payments in flight.
+            VaultNotEmpty,
+            /// No open tab with this id.
+            TabNotFound,
+            /// Only the tab's provider can draw from it.
+            NotTabProvider,
+            /// The tab's `expires_at` block has passed; it can only be closed.
+            TabExpired,
+            /// The tab terms are malformed: a zero limit or per-draw cap, a per-draw
+            /// cap above the limit or the mandate's per-payment cap, or an expiry in
+            /// the past or after the mandate's.
+            InvalidTab,
+            /// The draw is above the tab's per-draw cap.
+            PerDrawCapExceeded,
+            /// The draw does not fit in what is left of the tab.
+            TabLimitExceeded,
+            /// The vault already has the maximum number of open tabs.
+            TooManyTabs,
+            /// Only the vault owner, the agent that opened the tab or its provider
+            /// can close it before it expires; after that, anyone can.
+            TabCloseNotAllowed,
+            /// There are no credits to claim.
+            NoCredits,
+        }
+        /// The record of one payment. Mirrored by the `Paid` / `Drawn` events.
+        struct Receipt {
+            id: u64,
+            kind: ReceiptKind,
+            /// `None` for `pay_direct`.
+            vault_id: Option<u64>,
+            /// `Some` for tab draws.
+            tab_id: Option<u64>,
+            /// Who signed the payment: agent key, direct payer, or the provider for draws.
+            agent: ActorId,
+            payee: ActorId,
+            amount: u128,
+            call_ref: H256,
+            block: u32,
+        }
+        enum ReceiptKind {
+            /// `pay` from a vault by an agent key.
+            Pay,
+            /// `pay_direct` with attached value, no vault.
+            Direct,
+            /// `draw` from a tab by a provider.
+            Draw,
+        }
+        /// A metered tab: an amount reserved from a vault that one provider may
+        /// draw from, call by call.
+        struct TabInfo {
+            vault_id: u64,
+            /// The vault owner or the agent key that opened it.
+            opener: ActorId,
+            provider: ActorId,
+            /// Most the provider can draw in total.
+            limit: u128,
+            /// Most a single draw can take.
+            per_draw_cap: u128,
+            /// Total drawn so far.
+            drawn: u128,
+            /// Total paid out to the provider so far. `drawn - paid` is drawn but
+            /// not yet paid: it is paid once it reaches the existential deposit.
+            paid: u128,
+            opened_at: u32,
+            /// Block from which draws are refused and anyone can close the tab.
+            expires_at: u32,
+        }
+        /// How a closed tab's funds were split.
+        struct TabSettlement {
+            tab_id: u64,
+            vault_id: u64,
+            provider: ActorId,
+            drawn: u128,
+            /// Undrawn amount, back in the vault's free balance.
+            returned_to_vault: u128,
+            /// Drawn but unpaid amount paid to the provider in this reply (only
+            /// when the provider itself closes and it is at least the existential
+            /// deposit).
+            paid_to_provider: u128,
+            /// Drawn but unpaid amount added to the provider's claimable credits.
+            credited_to_provider: u128,
+        }
+    }
+}
+
+service Admin@0x10013bdd06251eae {
     events {
         Paused {
             by: ActorId,
@@ -408,8 +696,8 @@ service Admin@0x304f2cac31f13c06 {
         /// Removes the admin role for good. The program is left unpaused so
         /// that renouncing can never freeze payments.
         Renounce() throws RailError;
-        /// What the program owes all vault owners. Equals the program balance
-        /// whenever no payment is in flight.
+        /// What the program owes: all vault balances, reservations and provider
+        /// credits. Equals the program balance.
         @query
         TotalOwed() -> u128;
         Unpause() throws RailError;
@@ -424,6 +712,7 @@ service Admin@0x304f2cac31f13c06 {
             max_vaults_per_owner: u32,
             max_agents_per_vault: u32,
             max_receipts_per_vault: u32,
+            max_open_tabs_per_vault: u32,
             receipt_retention_blocks: u32,
         }
         /// Business errors returned to callers. A call that returns one of these
@@ -479,8 +768,29 @@ service Admin@0x304f2cac31f13c06 {
             InvalidPayee,
             /// The amount does not fit in what is left of the mandate's lifetime cap.
             LifetimeCapExceeded,
-            /// The vault still holds funds, reservations or payments in flight.
+            /// The vault still holds funds, open tabs or payments in flight.
             VaultNotEmpty,
+            /// No open tab with this id.
+            TabNotFound,
+            /// Only the tab's provider can draw from it.
+            NotTabProvider,
+            /// The tab's `expires_at` block has passed; it can only be closed.
+            TabExpired,
+            /// The tab terms are malformed: a zero limit or per-draw cap, a per-draw
+            /// cap above the limit or the mandate's per-payment cap, or an expiry in
+            /// the past or after the mandate's.
+            InvalidTab,
+            /// The draw is above the tab's per-draw cap.
+            PerDrawCapExceeded,
+            /// The draw does not fit in what is left of the tab.
+            TabLimitExceeded,
+            /// The vault already has the maximum number of open tabs.
+            TooManyTabs,
+            /// Only the vault owner, the agent that opened the tab or its provider
+            /// can close it before it expires; after that, anyone can.
+            TabCloseNotAllowed,
+            /// There are no credits to claim.
+            NoCredits,
         }
     }
 }
@@ -492,9 +802,10 @@ program UzozaRailClient {
         New(vault_cap: u128);
     }
     services {
-        Vault@0x4ab02794ddf04f5d,
-        Mandate@0x79900f959cdfabe1,
-        Pay@0xc37ade21efde1b1c,
-        Admin@0x304f2cac31f13c06,
+        Vault@0xefc02b36eb54e18c,
+        Mandate@0xe5c460eaf5ceace0,
+        Pay@0xbda34cb53e7095b6,
+        Tab@0xca694e8b920e2664,
+        Admin@0x10013bdd06251eae,
     }
 }

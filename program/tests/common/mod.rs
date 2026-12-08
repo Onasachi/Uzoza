@@ -20,6 +20,9 @@ pub const STRANGER: u64 = 104;
 pub const PAYEE_2: u64 = 105;
 pub const OWNER_2: u64 = 106;
 pub const AGENT_2: u64 = 107;
+/// A provider account funded for gas, so it can call `draw`.
+pub const PROVIDER: u64 = 108;
+pub const PROVIDER_2: u64 = 109;
 
 pub const VARA: u128 = 1_000_000_000_000;
 pub const ED: u128 = EXISTENTIAL_DEPOSIT;
@@ -39,7 +42,9 @@ impl Ctx {
     pub async fn new() -> Self {
         let system = System::new();
         system.init_logger_with_default_filter("gwasm=warn,gtest=warn,sails=warn");
-        for who in [ADMIN, OWNER, AGENT, STRANGER, OWNER_2, AGENT_2] {
+        for who in [
+            ADMIN, OWNER, AGENT, STRANGER, OWNER_2, AGENT_2, PROVIDER, PROVIDER_2,
+        ] {
             system.mint_to(who, 1_000_000 * VARA);
         }
         let code_id = system.submit_code(uzoza_rail::WASM_BINARY);

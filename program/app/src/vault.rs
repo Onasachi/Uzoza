@@ -174,8 +174,9 @@ impl VaultService<'_> {
         let attached = Syscall::message_value();
         let returned = {
             let mut s = self.state.borrow_mut();
+            let open_tabs = s.open_tab_count(vault_id);
             let vault = s.owned_vault_mut(vault_id, caller)?;
-            if vault.reserved != 0 || vault.in_flight != 0 {
+            if vault.reserved != 0 || vault.in_flight != 0 || open_tabs != 0 {
                 return Err(RailError::VaultNotEmpty);
             }
             let returned = vault

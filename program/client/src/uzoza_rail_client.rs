@@ -7,7 +7,8 @@ impl UzozaRailClientProgram {
     pub const ROUTE_ID_VAULT: u8 = 1;
     pub const ROUTE_ID_MANDATE: u8 = 2;
     pub const ROUTE_ID_PAY: u8 = 3;
-    pub const ROUTE_ID_ADMIN: u8 = 4;
+    pub const ROUTE_ID_TAB: u8 = 4;
+    pub const ROUTE_ID_ADMIN: u8 = 5;
 }
 
 impl sails_rs::client::Program for UzozaRailClientProgram {}
@@ -17,6 +18,7 @@ pub trait UzozaRailClient {
     fn vault(&self) -> sails_rs::client::Service<vault::VaultImpl, Self::Env>;
     fn mandate(&self) -> sails_rs::client::Service<mandate::MandateImpl, Self::Env>;
     fn pay(&self) -> sails_rs::client::Service<pay::PayImpl, Self::Env>;
+    fn tab(&self) -> sails_rs::client::Service<tab::TabImpl, Self::Env>;
     fn admin(&self) -> sails_rs::client::Service<admin::AdminImpl, Self::Env>;
 }
 
@@ -32,6 +34,9 @@ impl<E: sails_rs::client::GearEnv> UzozaRailClient
     }
     fn pay(&self) -> sails_rs::client::Service<pay::PayImpl, Self::Env> {
         self.service(UzozaRailClientProgram::ROUTE_ID_PAY)
+    }
+    fn tab(&self) -> sails_rs::client::Service<tab::TabImpl, Self::Env> {
+        self.service(UzozaRailClientProgram::ROUTE_ID_TAB)
     }
     fn admin(&self) -> sails_rs::client::Service<admin::AdminImpl, Self::Env> {
         self.service(UzozaRailClientProgram::ROUTE_ID_ADMIN)
@@ -124,8 +129,29 @@ pub mod vault {
         InvalidPayee,
         /// The amount does not fit in what is left of the mandate's lifetime cap.
         LifetimeCapExceeded,
-        /// The vault still holds funds, reservations or payments in flight.
+        /// The vault still holds funds, open tabs or payments in flight.
         VaultNotEmpty,
+        /// No open tab with this id.
+        TabNotFound,
+        /// Only the tab's provider can draw from it.
+        NotTabProvider,
+        /// The tab's `expires_at` block has passed; it can only be closed.
+        TabExpired,
+        /// The tab terms are malformed: a zero limit or per-draw cap, a per-draw
+        /// cap above the limit or the mandate's per-payment cap, or an expiry in
+        /// the past or after the mandate's.
+        InvalidTab,
+        /// The draw is above the tab's per-draw cap.
+        PerDrawCapExceeded,
+        /// The draw does not fit in what is left of the tab.
+        TabLimitExceeded,
+        /// The vault already has the maximum number of open tabs.
+        TooManyTabs,
+        /// Only the vault owner, the agent that opened the tab or its provider
+        /// can close it before it expires; after that, anyone can.
+        TabCloseNotAllowed,
+        /// There are no credits to claim.
+        NoCredits,
     }
     /// One owner's pot of VARA.
     #[sails_rs::sails_type(crate = sails_rs)]
@@ -185,7 +211,7 @@ pub mod vault {
 
     impl sails_rs::client::Identifiable for VaultImpl {
         const INTERFACE_ID: sails_rs::InterfaceId =
-            sails_rs::InterfaceId::from_bytes_8([74, 176, 39, 148, 221, 240, 79, 93]);
+            sails_rs::InterfaceId::from_bytes_8([239, 192, 43, 54, 235, 84, 225, 140]);
     }
 
     impl<E: sails_rs::client::GearEnv> Vault for sails_rs::client::Service<VaultImpl, E> {
@@ -405,8 +431,46 @@ pub mod mandate {
         InvalidPayee,
         /// The amount does not fit in what is left of the mandate's lifetime cap.
         LifetimeCapExceeded,
-        /// The vault still holds funds, reservations or payments in flight.
+        /// The vault still holds funds, open tabs or payments in flight.
         VaultNotEmpty,
+        /// No open tab with this id.
+        TabNotFound,
+        /// Only the tab's provider can draw from it.
+        NotTabProvider,
+        /// The tab's `expires_at` block has passed; it can only be closed.
+        TabExpired,
+        /// The tab terms are malformed: a zero limit or per-draw cap, a per-draw
+        /// cap above the limit or the mandate's per-payment cap, or an expiry in
+        /// the past or after the mandate's.
+        InvalidTab,
+        /// The draw is above the tab's per-draw cap.
+        PerDrawCapExceeded,
+        /// The draw does not fit in what is left of the tab.
+        TabLimitExceeded,
+        /// The vault already has the maximum number of open tabs.
+        TooManyTabs,
+        /// Only the vault owner, the agent that opened the tab or its provider
+        /// can close it before it expires; after that, anyone can.
+        TabCloseNotAllowed,
+        /// There are no credits to claim.
+        NoCredits,
+    }
+    /// How a closed tab's funds were split.
+    #[sails_rs::sails_type(crate = sails_rs)]
+    #[derive(PartialEq, Clone, Debug)]
+    pub struct TabSettlement {
+        pub tab_id: u64,
+        pub vault_id: u64,
+        pub provider: ActorId,
+        pub drawn: u128,
+        /// Undrawn amount, back in the vault's free balance.
+        pub returned_to_vault: u128,
+        /// Drawn but unpaid amount paid to the provider in this reply (only
+        /// when the provider itself closes and it is at least the existential
+        /// deposit).
+        pub paid_to_provider: u128,
+        /// Drawn but unpaid amount added to the provider's claimable credits.
+        pub credited_to_provider: u128,
     }
 
     pub trait Mandate {
@@ -436,7 +500,9 @@ pub mod mandate {
             &self,
             agent: ActorId,
         ) -> sails_rs::client::PendingCall<io::MandatesOf, Self::Env>;
-        /// Ends `agent`'s access to `vault_id` immediately. Owner only. Never
+        /// Ends `agent`'s access to `vault_id` immediately and closes every tab
+        /// it opened on the vault: undrawn amounts return to the vault, drawn
+        /// but unpaid amounts become the providers' credits. Owner only. Never
         /// pausable.
         fn revoke(
             &mut self,
@@ -449,7 +515,7 @@ pub mod mandate {
 
     impl sails_rs::client::Identifiable for MandateImpl {
         const INTERFACE_ID: sails_rs::InterfaceId =
-            sails_rs::InterfaceId::from_bytes_8([121, 144, 15, 149, 156, 223, 171, 225]);
+            sails_rs::InterfaceId::from_bytes_8([229, 196, 96, 234, 245, 206, 172, 224]);
     }
 
     impl<E: sails_rs::client::GearEnv> Mandate for sails_rs::client::Service<MandateImpl, E> {
@@ -511,8 +577,13 @@ pub mod mandate {
                 agent: ActorId,
                 terms: MandateTerms,
             },
+            /// The mandate ended. Tabs the agent had open on the vault were closed.
             #[codec(index = 1)]
-            Revoked { vault_id: u64, agent: ActorId },
+            Revoked {
+                vault_id: u64,
+                agent: ActorId,
+                closed_tabs: Vec<TabSettlement>,
+            },
         }
 
         impl MandateEvents {
@@ -613,8 +684,29 @@ pub mod pay {
         InvalidPayee,
         /// The amount does not fit in what is left of the mandate's lifetime cap.
         LifetimeCapExceeded,
-        /// The vault still holds funds, reservations or payments in flight.
+        /// The vault still holds funds, open tabs or payments in flight.
         VaultNotEmpty,
+        /// No open tab with this id.
+        TabNotFound,
+        /// Only the tab's provider can draw from it.
+        NotTabProvider,
+        /// The tab's `expires_at` block has passed; it can only be closed.
+        TabExpired,
+        /// The tab terms are malformed: a zero limit or per-draw cap, a per-draw
+        /// cap above the limit or the mandate's per-payment cap, or an expiry in
+        /// the past or after the mandate's.
+        InvalidTab,
+        /// The draw is above the tab's per-draw cap.
+        PerDrawCapExceeded,
+        /// The draw does not fit in what is left of the tab.
+        TabLimitExceeded,
+        /// The vault already has the maximum number of open tabs.
+        TooManyTabs,
+        /// Only the vault owner, the agent that opened the tab or its provider
+        /// can close it before it expires; after that, anyone can.
+        TabCloseNotAllowed,
+        /// There are no credits to claim.
+        NoCredits,
     }
     /// The record of one payment. Mirrored by the `Paid` / `Drawn` events.
     #[sails_rs::sails_type(crate = sails_rs)]
@@ -693,7 +785,7 @@ pub mod pay {
 
     impl sails_rs::client::Identifiable for PayImpl {
         const INTERFACE_ID: sails_rs::InterfaceId =
-            sails_rs::InterfaceId::from_bytes_8([195, 122, 222, 33, 239, 222, 27, 28]);
+            sails_rs::InterfaceId::from_bytes_8([189, 163, 76, 181, 62, 112, 149, 182]);
     }
 
     impl<E: sails_rs::client::GearEnv> Pay for sails_rs::client::Service<PayImpl, E> {
@@ -795,6 +887,333 @@ pub mod pay {
     }
 }
 
+pub mod tab {
+    use super::*;
+
+    /// The result of one draw.
+    #[sails_rs::sails_type(crate = sails_rs)]
+    #[derive(PartialEq, Clone, Debug)]
+    pub struct DrawOutcome {
+        pub receipt: Receipt,
+        /// Paid to the provider in this reply.
+        pub paid_out: u128,
+        /// Drawn but not yet paid, waiting to reach the existential deposit.
+        pub unsettled: u128,
+        /// What can still be drawn from the tab.
+        pub remaining: u128,
+    }
+    /// Business errors returned to callers. A call that returns one of these
+    /// makes no state change and moves no value.
+    #[sails_rs::sails_type(crate = sails_rs)]
+    #[derive(PartialEq, Clone, Debug)]
+    pub enum RailError {
+        /// The program is paused: new deposits and payments are refused.
+        Paused,
+        /// No vault with this id.
+        VaultNotFound,
+        /// Caller is not the owner of this vault.
+        NotVaultOwner,
+        /// The call needs a non-zero amount (or attached value).
+        ZeroAmount,
+        /// The deposit would take the vault above the beta per-vault cap.
+        VaultCapExceeded,
+        /// The vault's free balance does not cover the amount.
+        InsufficientBalance,
+        /// A value transfer must be zero or at least the existential deposit.
+        BelowExistentialDeposit,
+        /// Caller is not the admin, or the admin role was renounced.
+        NotAdmin,
+        /// The runtime refused to send the value.
+        TransferFailed,
+        /// No mandate for this agent on this vault.
+        MandateNotFound,
+        /// The mandate's `expires_at` block has passed.
+        MandateExpired,
+        /// The mandate terms are malformed: a zero cap or period, an expiry in
+        /// the past, a per-payment cap above the period or lifetime cap, or no
+        /// payees / too many payees.
+        InvalidMandate,
+        /// The payee is not on the mandate's whitelist.
+        PayeeNotAllowed,
+        /// The amount is above the mandate's per-payment cap.
+        PerPaymentCapExceeded,
+        /// The amount does not fit in what is left of the period budget.
+        PeriodBudgetExceeded,
+        /// This `call_ref` was already used on this vault (or by this payer).
+        DuplicateCallRef,
+        /// The vault owner cannot also be an agent on their own vault.
+        OwnerCannotBeAgent,
+        /// Value was attached to a call that does not take value.
+        UnexpectedValue,
+        /// Arithmetic overflow.
+        Overflow,
+        /// The owner already holds the maximum number of vaults.
+        TooManyVaults,
+        /// The vault already has the maximum number of agents.
+        TooManyAgents,
+        /// The agent is the zero address or the rail program itself.
+        InvalidAgent,
+        /// A payee is the zero address or the rail program itself.
+        InvalidPayee,
+        /// The amount does not fit in what is left of the mandate's lifetime cap.
+        LifetimeCapExceeded,
+        /// The vault still holds funds, open tabs or payments in flight.
+        VaultNotEmpty,
+        /// No open tab with this id.
+        TabNotFound,
+        /// Only the tab's provider can draw from it.
+        NotTabProvider,
+        /// The tab's `expires_at` block has passed; it can only be closed.
+        TabExpired,
+        /// The tab terms are malformed: a zero limit or per-draw cap, a per-draw
+        /// cap above the limit or the mandate's per-payment cap, or an expiry in
+        /// the past or after the mandate's.
+        InvalidTab,
+        /// The draw is above the tab's per-draw cap.
+        PerDrawCapExceeded,
+        /// The draw does not fit in what is left of the tab.
+        TabLimitExceeded,
+        /// The vault already has the maximum number of open tabs.
+        TooManyTabs,
+        /// Only the vault owner, the agent that opened the tab or its provider
+        /// can close it before it expires; after that, anyone can.
+        TabCloseNotAllowed,
+        /// There are no credits to claim.
+        NoCredits,
+    }
+    /// The record of one payment. Mirrored by the `Paid` / `Drawn` events.
+    #[sails_rs::sails_type(crate = sails_rs)]
+    #[derive(PartialEq, Clone, Debug)]
+    pub struct Receipt {
+        pub id: u64,
+        pub kind: ReceiptKind,
+        /// `None` for `pay_direct`.
+        pub vault_id: Option<u64>,
+        /// `Some` for tab draws.
+        pub tab_id: Option<u64>,
+        /// Who signed the payment: agent key, direct payer, or the provider for draws.
+        pub agent: ActorId,
+        pub payee: ActorId,
+        pub amount: u128,
+        pub call_ref: H256,
+        pub block: u32,
+    }
+    #[sails_rs::sails_type(crate = sails_rs)]
+    #[derive(PartialEq, Clone, Debug)]
+    pub enum ReceiptKind {
+        /// `pay` from a vault by an agent key.
+        Pay,
+        /// `pay_direct` with attached value, no vault.
+        Direct,
+        /// `draw` from a tab by a provider.
+        Draw,
+    }
+    /// A metered tab: an amount reserved from a vault that one provider may
+    /// draw from, call by call.
+    #[sails_rs::sails_type(crate = sails_rs)]
+    #[derive(PartialEq, Clone, Debug)]
+    pub struct TabInfo {
+        pub vault_id: u64,
+        /// The vault owner or the agent key that opened it.
+        pub opener: ActorId,
+        pub provider: ActorId,
+        /// Most the provider can draw in total.
+        pub limit: u128,
+        /// Most a single draw can take.
+        pub per_draw_cap: u128,
+        /// Total drawn so far.
+        pub drawn: u128,
+        /// Total paid out to the provider so far. `drawn - paid` is drawn but
+        /// not yet paid: it is paid once it reaches the existential deposit.
+        pub paid: u128,
+        pub opened_at: u32,
+        /// Block from which draws are refused and anyone can close the tab.
+        pub expires_at: u32,
+    }
+    /// How a closed tab's funds were split.
+    #[sails_rs::sails_type(crate = sails_rs)]
+    #[derive(PartialEq, Clone, Debug)]
+    pub struct TabSettlement {
+        pub tab_id: u64,
+        pub vault_id: u64,
+        pub provider: ActorId,
+        pub drawn: u128,
+        /// Undrawn amount, back in the vault's free balance.
+        pub returned_to_vault: u128,
+        /// Drawn but unpaid amount paid to the provider in this reply (only
+        /// when the provider itself closes and it is at least the existential
+        /// deposit).
+        pub paid_to_provider: u128,
+        /// Drawn but unpaid amount added to the provider's claimable credits.
+        pub credited_to_provider: u128,
+    }
+
+    pub trait Tab {
+        type Env: sails_rs::client::GearEnv;
+        /// Pays the caller all its credits from closed tabs, in the reply.
+        /// Never pausable. Credits below the existential deposit stay until more
+        /// accrue.
+        fn claim_credits(&mut self) -> sails_rs::client::PendingCall<io::ClaimCredits, Self::Env>;
+        /// Closes the tab. The undrawn amount goes back to the vault. Drawn but
+        /// unpaid amounts are paid to the provider in this reply if the provider
+        /// closes and they reach the existential deposit; otherwise they become
+        /// the provider's credits.
+        ///
+        /// The vault owner, the agent that opened the tab and the provider can
+        /// close it at any time; after it expires, anyone can. Never pausable.
+        fn close_tab(
+            &mut self,
+            tab_id: u64,
+        ) -> sails_rs::client::PendingCall<io::CloseTab, Self::Env>;
+        /// Credits `provider` can claim.
+        fn credits_of(
+            &self,
+            provider: ActorId,
+        ) -> sails_rs::client::PendingCall<io::CreditsOf, Self::Env>;
+        /// Takes `amount` from the tab for one call, identified by `call_ref`.
+        /// Provider only, before the tab expires. Pausable.
+        ///
+        /// Once the drawn but unpaid amount reaches the existential deposit it
+        /// is all paid to the provider in this reply.
+        fn draw(
+            &mut self,
+            tab_id: u64,
+            amount: u128,
+            call_ref: H256,
+        ) -> sails_rs::client::PendingCall<io::Draw, Self::Env>;
+        /// Reserves `limit` from `vault_id` for `provider` to draw from, at most
+        /// `per_draw_cap` a call, until `expires_at`. Pausable.
+        ///
+        /// The owner can open a tab for any provider. An agent can only open one
+        /// within its mandate: the provider must be a whitelisted payee,
+        /// `per_draw_cap` at most its per-payment cap, the tab may not outlive
+        /// the mandate, and the whole `limit` counts against its period and
+        /// lifetime budgets when the tab opens. Undrawn amounts return to the
+        /// vault on close but not to the agent's budget.
+        fn open_tab(
+            &mut self,
+            vault_id: u64,
+            provider: ActorId,
+            limit: u128,
+            per_draw_cap: u128,
+            expires_at: u32,
+        ) -> sails_rs::client::PendingCall<io::OpenTab, Self::Env>;
+        /// One open tab.
+        fn tab(&self, tab_id: u64) -> sails_rs::client::PendingCall<io::Tab, Self::Env>;
+        /// Every open tab on `vault_id`.
+        fn tabs_of(&self, vault_id: u64) -> sails_rs::client::PendingCall<io::TabsOf, Self::Env>;
+    }
+
+    pub struct TabImpl;
+
+    impl sails_rs::client::Identifiable for TabImpl {
+        const INTERFACE_ID: sails_rs::InterfaceId =
+            sails_rs::InterfaceId::from_bytes_8([202, 105, 78, 139, 146, 14, 38, 100]);
+    }
+
+    impl<E: sails_rs::client::GearEnv> Tab for sails_rs::client::Service<TabImpl, E> {
+        type Env = E;
+        fn claim_credits(&mut self) -> sails_rs::client::PendingCall<io::ClaimCredits, Self::Env> {
+            self.pending_call(())
+        }
+        fn close_tab(
+            &mut self,
+            tab_id: u64,
+        ) -> sails_rs::client::PendingCall<io::CloseTab, Self::Env> {
+            self.pending_call((tab_id,))
+        }
+        fn credits_of(
+            &self,
+            provider: ActorId,
+        ) -> sails_rs::client::PendingCall<io::CreditsOf, Self::Env> {
+            self.pending_call((provider,))
+        }
+        fn draw(
+            &mut self,
+            tab_id: u64,
+            amount: u128,
+            call_ref: H256,
+        ) -> sails_rs::client::PendingCall<io::Draw, Self::Env> {
+            self.pending_call((tab_id, amount, call_ref))
+        }
+        fn open_tab(
+            &mut self,
+            vault_id: u64,
+            provider: ActorId,
+            limit: u128,
+            per_draw_cap: u128,
+            expires_at: u32,
+        ) -> sails_rs::client::PendingCall<io::OpenTab, Self::Env> {
+            self.pending_call((vault_id, provider, limit, per_draw_cap, expires_at))
+        }
+        fn tab(&self, tab_id: u64) -> sails_rs::client::PendingCall<io::Tab, Self::Env> {
+            self.pending_call((tab_id,))
+        }
+        fn tabs_of(&self, vault_id: u64) -> sails_rs::client::PendingCall<io::TabsOf, Self::Env> {
+            self.pending_call((vault_id,))
+        }
+    }
+
+    pub mod io {
+        use super::*;
+        sails_rs::io_struct_impl!(ClaimCredits () -> u128 | super::RailError, 0, <super::TabImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(CloseTab (tab_id: u64) -> super::TabSettlement | super::RailError, 1, <super::TabImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(CreditsOf (provider: ActorId) -> u128, 2, <super::TabImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(Draw (tab_id: u64, amount: u128, call_ref: H256) -> super::DrawOutcome | super::RailError, 3, <super::TabImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(OpenTab (vault_id: u64, provider: ActorId, limit: u128, per_draw_cap: u128, expires_at: u32) -> u64 | super::RailError, 4, <super::TabImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(Tab (tab_id: u64) -> super::Option<super::TabInfo, >, 5, <super::TabImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(TabsOf (vault_id: u64) -> Vec<(u64, super::TabInfo, )>, 6, <super::TabImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub mod events {
+        use super::*;
+        #[sails_rs::sails_type(crate = sails_rs)]
+        #[derive(PartialEq, Debug)]
+        pub enum TabEvents {
+            #[codec(index = 0)]
+            Closed(TabSettlement),
+            #[codec(index = 1)]
+            CreditsClaimed { provider: ActorId, amount: u128 },
+            /// One draw. The receipt is the permanent record; `paid_out` is what
+            /// went to the provider with this draw.
+            #[codec(index = 2)]
+            Drawn { receipt: Receipt, paid_out: u128 },
+            #[codec(index = 3)]
+            Opened { tab_id: u64, tab: TabInfo },
+        }
+
+        impl TabEvents {
+            pub fn entry_id(&self) -> u16 {
+                match self {
+                    Self::Closed { .. } => 0,
+                    Self::CreditsClaimed { .. } => 1,
+                    Self::Drawn { .. } => 2,
+                    Self::Opened { .. } => 3,
+                }
+            }
+        }
+
+        impl sails_rs::client::Event for TabEvents {
+            fn decode_event(
+                route: &sails_rs::client::RouteIdx,
+                payload: impl AsRef<[u8]>,
+            ) -> Result<Self, sails_rs::scale_codec::Error> {
+                sails_rs::client::decode_event_v2::<Self>(route.0, payload)
+            }
+        }
+
+        impl sails_rs::client::Identifiable for TabEvents {
+            const INTERFACE_ID: sails_rs::InterfaceId =
+                <TabImpl as sails_rs::client::Identifiable>::INTERFACE_ID;
+        }
+
+        impl sails_rs::client::ServiceWithEvents for TabImpl {
+            type Event = TabEvents;
+        }
+    }
+}
+
 pub mod admin {
     use super::*;
 
@@ -809,6 +1228,7 @@ pub mod admin {
         pub max_vaults_per_owner: u32,
         pub max_agents_per_vault: u32,
         pub max_receipts_per_vault: u32,
+        pub max_open_tabs_per_vault: u32,
         pub receipt_retention_blocks: u32,
     }
     /// Business errors returned to callers. A call that returns one of these
@@ -866,8 +1286,29 @@ pub mod admin {
         InvalidPayee,
         /// The amount does not fit in what is left of the mandate's lifetime cap.
         LifetimeCapExceeded,
-        /// The vault still holds funds, reservations or payments in flight.
+        /// The vault still holds funds, open tabs or payments in flight.
         VaultNotEmpty,
+        /// No open tab with this id.
+        TabNotFound,
+        /// Only the tab's provider can draw from it.
+        NotTabProvider,
+        /// The tab's `expires_at` block has passed; it can only be closed.
+        TabExpired,
+        /// The tab terms are malformed: a zero limit or per-draw cap, a per-draw
+        /// cap above the limit or the mandate's per-payment cap, or an expiry in
+        /// the past or after the mandate's.
+        InvalidTab,
+        /// The draw is above the tab's per-draw cap.
+        PerDrawCapExceeded,
+        /// The draw does not fit in what is left of the tab.
+        TabLimitExceeded,
+        /// The vault already has the maximum number of open tabs.
+        TooManyTabs,
+        /// Only the vault owner, the agent that opened the tab or its provider
+        /// can close it before it expires; after that, anyone can.
+        TabCloseNotAllowed,
+        /// There are no credits to claim.
+        NoCredits,
     }
 
     pub trait Admin {
@@ -878,8 +1319,8 @@ pub mod admin {
         /// Removes the admin role for good. The program is left unpaused so
         /// that renouncing can never freeze payments.
         fn renounce(&mut self) -> sails_rs::client::PendingCall<io::Renounce, Self::Env>;
-        /// What the program owes all vault owners. Equals the program balance
-        /// whenever no payment is in flight.
+        /// What the program owes: all vault balances, reservations and provider
+        /// credits. Equals the program balance.
         fn total_owed(&self) -> sails_rs::client::PendingCall<io::TotalOwed, Self::Env>;
         fn unpause(&mut self) -> sails_rs::client::PendingCall<io::Unpause, Self::Env>;
     }
@@ -888,7 +1329,7 @@ pub mod admin {
 
     impl sails_rs::client::Identifiable for AdminImpl {
         const INTERFACE_ID: sails_rs::InterfaceId =
-            sails_rs::InterfaceId::from_bytes_8([48, 79, 44, 172, 49, 241, 60, 6]);
+            sails_rs::InterfaceId::from_bytes_8([16, 1, 59, 221, 6, 37, 30, 174]);
     }
 
     impl<E: sails_rs::client::GearEnv> Admin for sails_rs::client::Service<AdminImpl, E> {

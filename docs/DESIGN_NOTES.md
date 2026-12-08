@@ -53,6 +53,36 @@ credited, so an unclear outcome can never make the rail insolvent
 Provider programs should charge through tabs, where `draw` pays out in the reply
 to the provider's own call. That works for programs as well as accounts.
 
+## Tabs: sub-ED pricing, payouts in the reply, credits
+
+A provider calls `draw` before it serves each call. Draws can be any size,
+including well under 1 VARA. They accrue on the tab, and as soon as the drawn but
+unpaid amount reaches the existential deposit, all of it is paid to the provider
+in the reply to its own `draw` call. Paying in the reply has two advantages: the
+value always reaches the caller (the provider), and it works for provider
+programs as well as accounts, with no bounce to handle.
+
+When a tab closes, the undrawn amount returns to the vault's free balance. Any
+drawn amount still under 1 VARA becomes the provider's credits. Only the
+provider can claim them, with `claim_credits`, once they reach 1 VARA. Nobody
+else can move them, and claiming is never pausable. `total_owed` includes
+credits, so the balance check (program balance == total_owed) holds with tabs
+open, closed and claimed.
+
+Who can close a tab: the vault owner, the agent that opened it, or the provider,
+at any time. After expiry, anyone can. That makes closing expired tabs
+permissionless, with no need for the team.
+
+Agent limits: an agent can open a tab only for one of its whitelisted payees.
+The per-draw cap must be at most its per-payment cap, and the tab can't outlive
+its mandate. The whole limit counts against the agent's period and lifetime
+budgets when the tab opens. Undrawn amounts go back to the vault on close, but
+not back to the agent's budget, so opening and closing tabs can't be used to
+grow an agent's spending power. Revoking an agent also closes every tab it
+opened on that vault (the kill switch); tabs the owner opened stay open.
+
+A vault with any open tab can't be closed, even a tab fully drawn and paid out.
+
 ## Receipts and replay window
 
 Receipts and their `call_ref`s stay in state for `RECEIPT_RETENTION_BLOCKS`
