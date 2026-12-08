@@ -7,6 +7,9 @@
 use crate::state::*;
 use sails_rs::{cell::RefCell, prelude::*};
 
+/// Most receipts one `recent_receipts` query returns.
+pub const MAX_RECEIPTS_PER_QUERY: u32 = 100;
+
 #[event]
 #[sails_type]
 #[derive(Clone, Debug, PartialEq)]
@@ -26,7 +29,7 @@ impl<'a> PayService<'a> {
 }
 
 /// Runs every check of `pay` in the order the plan fixes, then debits the
-/// vault and the mandate's period budget. Value is sent by the caller.
+/// vault and the mandate's budgets. Value is sent by the caller.
 pub fn authorize_and_debit(
     s: &mut RailState,
     agent: ActorId,
@@ -55,16 +58,8 @@ pub fn authorize_and_debit(
     if mandate.payees.binary_search(&payee).is_err() {
         return Err(RailError::PayeeNotAllowed);
     }
-    // 4. Amount is at or under the per-payment cap.
-    if amount > mandate.per_payment_cap {
-        return Err(RailError::PerPaymentCapExceeded);
-    }
-    // 5. Amount fits in what is left of the period budget.
-    mandate.roll_period(now);
-    if amount > mandate.remaining_in_period() {
-        return Err(RailError::PeriodBudgetExceeded);
-    }
-    mandate.spent_in_period += amount;
+    // 4 + 5. Per-payment cap, then the period and lifetime budgets.
+    mandate.spend(amount, now)?;
     // 6. Vault balance covers the amount.
     let vault = s.vault_mut(vault_id)?;
     if amount > vault.balance {
@@ -72,10 +67,18 @@ pub fn authorize_and_debit(
     }
     vault.balance -= amount;
     // 7. call_ref has not been used before on this vault.
-    if s.call_ref_used(Some(vault_id), agent, call_ref) {
+    if s.vault_ref_used(vault_id, call_ref) {
         return Err(RailError::DuplicateCallRef);
     }
     Ok(())
+}
+
+/// Sends `amount` to `to` with zero gas. For a user account Vara delivers the
+/// value at once and skips the mailbox.
+fn send_value(to: ActorId, amount: u128) -> RailResult<()> {
+    sails_rs::gstd::msg::send_bytes_with_gas(to, [], 0, amount)
+        .map(|_| ())
+        .map_err(|_| RailError::TransferFailed)
 }
 
 #[service(events = PayEvents)]
@@ -92,16 +95,15 @@ impl PayService<'_> {
     ) -> Result<Receipt, RailError> {
         let agent = Syscall::message_source();
         let now = Syscall::block_height();
-        if Syscall::message_value() != 0 {
-            return Err(RailError::UnexpectedValue);
-        }
+        ensure_no_value()?;
         // 8. Debit state first, then send the value, then emit.
         let receipt = {
             let mut s = self.state.borrow_mut();
             authorize_and_debit(&mut s, agent, vault_id, payee, amount, call_ref, now)?;
-            s.record_receipt(
+            s.record_vault_receipt(
                 ReceiptKind::Pay,
-                Some(vault_id),
+                vault_id,
+                None,
                 agent,
                 payee,
                 amount,
@@ -129,18 +131,13 @@ impl PayService<'_> {
             if amount == 0 {
                 return Err(RailError::ZeroAmount);
             }
-            if s.call_ref_used(None, payer, call_ref) {
+            if !is_valid_counterparty(payee) {
+                return Err(RailError::InvalidPayee);
+            }
+            if s.direct_ref_used(payer, call_ref) {
                 return Err(RailError::DuplicateCallRef);
             }
-            s.record_receipt(
-                ReceiptKind::Direct,
-                None,
-                payer,
-                payee,
-                amount,
-                call_ref,
-                now,
-            )
+            s.record_direct_receipt(payer, payee, amount, call_ref, now)
         };
         send_value(payee, amount)?;
         self.emit_event(PayEvents::Paid(receipt.clone()))
@@ -148,51 +145,37 @@ impl PayService<'_> {
         Ok(receipt)
     }
 
-    /// The recent receipt for `call_ref` on `vault_id`, if still retained.
+    /// The retained receipt for `call_ref` on `vault_id`, if any.
     /// Lets a provider program confirm a payment with a query.
     #[export]
     pub fn receipt_for(&self, vault_id: VaultId, call_ref: H256) -> Option<Receipt> {
-        self.find(Some(vault_id), ActorId::zero(), call_ref)
+        self.state
+            .borrow()
+            .vault_receipt(vault_id, call_ref)
+            .cloned()
     }
 
-    /// The recent `pay_direct` receipt from `payer` for `call_ref`.
+    /// The retained `pay_direct` receipt from `payer` for `call_ref`.
     #[export]
     pub fn direct_receipt_for(&self, payer: ActorId, call_ref: H256) -> Option<Receipt> {
-        self.find(None, payer, call_ref)
+        self.state.borrow().direct_receipt(payer, call_ref).cloned()
     }
 
-    /// A retained receipt by id.
-    #[export]
-    pub fn receipt(&self, id: ReceiptId) -> Option<Receipt> {
-        let s = self.state.borrow();
-        let first = s.receipts.front()?.id;
-        let idx = id.checked_sub(first)? as usize;
-        s.receipts.get(idx).filter(|r| r.id == id).cloned()
-    }
-
-    /// Up to `limit` most recent retained receipts touching `vault_id`,
-    /// newest first.
+    /// Up to `limit` (at most 100) most recent retained receipts of
+    /// `vault_id`, newest first.
     #[export]
     pub fn recent_receipts(&self, vault_id: VaultId, limit: u32) -> Vec<Receipt> {
         self.state
             .borrow()
-            .receipts
-            .iter()
-            .rev()
-            .filter(|r| r.vault_id == Some(vault_id))
-            .take(limit.min(100) as usize)
-            .cloned()
-            .collect()
-    }
-}
-
-impl PayService<'_> {
-    fn find(&self, vault_id: Option<VaultId>, payer: ActorId, call_ref: H256) -> Option<Receipt> {
-        let s = self.state.borrow();
-        let id = *s
-            .call_refs
-            .get(&RailState::call_ref_key(vault_id, payer, call_ref))?;
-        let first = s.receipts.front()?.id;
-        s.receipts.get((id - first) as usize).cloned()
+            .vault_receipts
+            .get(&vault_id)
+            .map(|q| {
+                q.iter()
+                    .rev()
+                    .take(limit.min(MAX_RECEIPTS_PER_QUERY) as usize)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 }

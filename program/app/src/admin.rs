@@ -2,6 +2,11 @@
 //!
 //! The admin can stop new deposits and new payments. It cannot withdraw,
 //! change a mandate or payee, block a withdrawal, or touch any balance.
+//!
+//! Pause scope. While paused, these are refused: `create_vault`, `deposit`,
+//! `pay`, `pay_direct`, `open_tab` and `draw`. These always work:
+//! `withdraw`, `close_vault`, `grant`, `revoke`, `close_tab`,
+//! `claim_credits` and every query.
 
 use crate::state::*;
 use sails_rs::{cell::RefCell, prelude::*};
@@ -15,7 +20,7 @@ pub enum AdminEvents {
     Renounced { by: ActorId },
 }
 
-/// Read-only snapshot of program-wide settings.
+/// Read-only snapshot of program-wide settings and limits.
 #[sails_type]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RailConfig {
@@ -23,6 +28,9 @@ pub struct RailConfig {
     pub paused: bool,
     pub vault_cap: u128,
     pub max_payees: u32,
+    pub max_vaults_per_owner: u32,
+    pub max_agents_per_vault: u32,
+    pub max_receipts_per_vault: u32,
     pub receipt_retention_blocks: u32,
 }
 
@@ -36,6 +44,7 @@ impl<'a> AdminService<'a> {
     }
 
     fn ensure_admin(&self) -> RailResult<ActorId> {
+        ensure_no_value()?;
         let caller = Syscall::message_source();
         match self.state.borrow().admin {
             Some(admin) if admin == caller => Ok(caller),
@@ -86,11 +95,15 @@ impl AdminService<'_> {
             paused: s.paused,
             vault_cap: s.vault_cap,
             max_payees: MAX_PAYEES as u32,
+            max_vaults_per_owner: MAX_VAULTS_PER_OWNER as u32,
+            max_agents_per_vault: MAX_AGENTS_PER_VAULT as u32,
+            max_receipts_per_vault: MAX_RECEIPTS_PER_VAULT as u32,
             receipt_retention_blocks: RECEIPT_RETENTION_BLOCKS,
         }
     }
 
-    /// What the program owes all vault owners. Equals the program balance.
+    /// What the program owes all vault owners. Equals the program balance
+    /// whenever no payment is in flight.
     #[export]
     pub fn total_owed(&self) -> u128 {
         self.state.borrow().total_owed()

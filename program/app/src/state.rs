@@ -1,9 +1,13 @@
 //! Program state shared by every service.
 //!
 //! All balances live here. Nothing off-chain is trusted for limits.
+//!
+//! Every collection is bounded, so no caller can grow program memory without
+//! limit: vaults per owner, agents per vault, payees per mandate, and receipts
+//! kept per vault and for direct payments all have hard caps.
 
 use sails_rs::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     prelude::*,
 };
 
@@ -13,17 +17,21 @@ pub type TabId = u64;
 
 /// Most payees a single mandate may whitelist.
 pub const MAX_PAYEES: usize = 32;
-
+/// Most vaults one owner may hold at a time.
+pub const MAX_VAULTS_PER_OWNER: usize = 16;
+/// Most agent keys with a mandate on one vault.
+pub const MAX_AGENTS_PER_VAULT: usize = 16;
 /// How long a receipt (and its `call_ref`) is kept in state: about one day
 /// at Vara's 3-second blocks. Older receipts live on only as events.
 pub const RECEIPT_RETENTION_BLOCKS: u32 = 28_800;
+/// Receipts kept per vault. Each vault has its own ring, so traffic on one
+/// vault can never evict another vault's receipts or replay records.
+pub const MAX_RECEIPTS_PER_VAULT: usize = 128;
+/// Receipts kept for `pay_direct`, across all payers.
+pub const MAX_DIRECT_RECEIPTS: usize = 4_096;
 
-/// Hard ceiling on receipts kept in state, so program memory stays bounded
-/// even under heavy load. When full, the oldest receipt is pruned first.
-pub const MAX_RETAINED_RECEIPTS: usize = 20_000;
-
-/// Business errors returned to callers. Every rejected call reverts all
-/// state changes it made.
+/// Business errors returned to callers. A call that returns one of these
+/// makes no state change and moves no value.
 #[sails_type]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RailError {
@@ -33,7 +41,7 @@ pub enum RailError {
     VaultNotFound,
     /// Caller is not the owner of this vault.
     NotVaultOwner,
-    /// A deposit or create call carried no value.
+    /// The call needs a non-zero amount (or attached value).
     ZeroAmount,
     /// The deposit would take the vault above the beta per-vault cap.
     VaultCapExceeded,
@@ -49,8 +57,9 @@ pub enum RailError {
     MandateNotFound,
     /// The mandate's `expires_at` block has passed.
     MandateExpired,
-    /// The mandate is malformed (zero caps, zero period, expiry in the past,
-    /// per-payment cap above period cap, or too many payees).
+    /// The mandate terms are malformed: a zero cap or period, an expiry in
+    /// the past, a per-payment cap above the period or lifetime cap, or no
+    /// payees / too many payees.
     InvalidMandate,
     /// The payee is not on the mandate's whitelist.
     PayeeNotAllowed,
@@ -58,14 +67,26 @@ pub enum RailError {
     PerPaymentCapExceeded,
     /// The amount does not fit in what is left of the period budget.
     PeriodBudgetExceeded,
-    /// This `call_ref` was already used on this vault.
+    /// This `call_ref` was already used on this vault (or by this payer).
     DuplicateCallRef,
-    /// The caller is the vault owner; owners cannot be agents on their own vault.
+    /// The vault owner cannot also be an agent on their own vault.
     OwnerCannotBeAgent,
     /// Value was attached to a call that does not take value.
     UnexpectedValue,
     /// Arithmetic overflow.
     Overflow,
+    /// The owner already holds the maximum number of vaults.
+    TooManyVaults,
+    /// The vault already has the maximum number of agents.
+    TooManyAgents,
+    /// The agent is the zero address or the rail program itself.
+    InvalidAgent,
+    /// A payee is the zero address or the rail program itself.
+    InvalidPayee,
+    /// The amount does not fit in what is left of the mandate's lifetime cap.
+    LifetimeCapExceeded,
+    /// The vault still holds funds, reservations or payments in flight.
+    VaultNotEmpty,
 }
 
 pub type RailResult<T> = Result<T, RailError>;
@@ -77,9 +98,11 @@ pub struct VaultInfo {
     pub owner: ActorId,
     /// Free balance: what can be paid out or withdrawn right now.
     pub balance: u128,
-    /// Amount reserved in open tabs. Counted separately so the invariant
-    /// `sum(balance + reserved) == program balance` stays checkable.
+    /// Amount reserved in open tabs, including drawn but unsettled amounts.
     pub reserved: u128,
+    /// Amount sent to payees whose delivery is not yet confirmed. It is
+    /// re-credited to `balance` if the transfer bounces.
+    pub in_flight: u128,
 }
 
 /// What an agent key may spend from one vault.
@@ -92,14 +115,18 @@ pub struct MandateRecord {
     pub period_cap: u128,
     /// Period length in blocks. Rolls over lazily on the next payment.
     pub period_blocks: u32,
-    /// Block number after which the agent key stops working.
+    /// Most the agent can ever spend under this mandate, across all periods.
+    pub lifetime_cap: u128,
+    /// Block number from which the agent key stops working.
     pub expires_at: u32,
-    /// Whitelisted payee accounts or program ids, at most [`MAX_PAYEES`].
+    /// Whitelisted payee accounts, sorted, at most [`MAX_PAYEES`].
     pub payees: Vec<ActorId>,
     /// Block the current period started at.
     pub period_start: u32,
     /// Amount spent in the current period.
     pub spent_in_period: u128,
+    /// Amount spent over the mandate's life.
+    pub spent_total: u128,
 }
 
 /// Mandate fields the owner chooses when granting.
@@ -109,6 +136,7 @@ pub struct MandateTerms {
     pub per_payment_cap: u128,
     pub period_cap: u128,
     pub period_blocks: u32,
+    pub lifetime_cap: u128,
     pub expires_at: u32,
     pub payees: Vec<ActorId>,
 }
@@ -132,6 +160,8 @@ pub struct Receipt {
     pub kind: ReceiptKind,
     /// `None` for `pay_direct`.
     pub vault_id: Option<VaultId>,
+    /// `Some` for tab draws.
+    pub tab_id: Option<TabId>,
     /// Who signed the payment: agent key, direct payer, or the provider for draws.
     pub agent: ActorId,
     pub payee: ActorId,
@@ -148,14 +178,24 @@ pub struct RailState {
     pub vault_cap: u128,
     pub next_vault_id: VaultId,
     pub vaults: BTreeMap<VaultId, VaultInfo>,
+    pub vaults_by_owner: BTreeMap<ActorId, BTreeSet<VaultId>>,
     pub mandates: BTreeMap<(VaultId, ActorId), MandateRecord>,
     pub next_receipt_id: ReceiptId,
-    /// Recent receipts, oldest first.
-    pub receipts: VecDeque<Receipt>,
-    /// Index of recent `call_ref`s per vault (or per direct payer), for
-    /// replay protection and lookups. Pruned together with `receipts`.
-    pub call_refs: BTreeMap<(Option<VaultId>, ActorId, H256), ReceiptId>,
+    /// Recent receipts per vault, oldest first.
+    pub vault_receipts: BTreeMap<VaultId, VecDeque<Receipt>>,
+    /// `call_ref`s of payments that have left the program but are not yet
+    /// confirmed. They count as used, so a payment cannot be sent twice.
+    pub pending_refs: BTreeSet<(VaultId, H256)>,
+    /// Recent `pay_direct` receipts, oldest first.
+    pub direct_receipts: VecDeque<Receipt>,
+    /// Index of `direct_receipts` by payer and `call_ref`.
+    pub direct_index: BTreeMap<(ActorId, H256), ReceiptId>,
 }
+
+/// Smallest and largest possible actor ids, for range scans over
+/// `(VaultId, ActorId)` keys.
+const ACTOR_MIN: ActorId = ActorId::zero();
+const ACTOR_MAX: ActorId = ActorId::new([0xff; 32]);
 
 impl RailState {
     pub fn new(admin: ActorId, vault_cap: u128) -> Self {
@@ -165,10 +205,13 @@ impl RailState {
             vault_cap,
             next_vault_id: 1,
             vaults: BTreeMap::new(),
+            vaults_by_owner: BTreeMap::new(),
             mandates: BTreeMap::new(),
             next_receipt_id: 1,
-            receipts: VecDeque::new(),
-            call_refs: BTreeMap::new(),
+            vault_receipts: BTreeMap::new(),
+            pending_refs: BTreeSet::new(),
+            direct_receipts: VecDeque::new(),
+            direct_index: BTreeMap::new(),
         }
     }
 
@@ -196,8 +239,20 @@ impl RailState {
         Ok(vault)
     }
 
+    pub fn vault_count_of(&self, owner: ActorId) -> usize {
+        self.vaults_by_owner.get(&owner).map_or(0, |s| s.len())
+    }
+
+    /// Agents holding a mandate on `vault_id`, in key order.
+    pub fn agents_of(&self, vault_id: VaultId) -> impl Iterator<Item = ActorId> + '_ {
+        self.mandates
+            .range((vault_id, ACTOR_MIN)..=(vault_id, ACTOR_MAX))
+            .map(|((_, agent), _)| *agent)
+    }
+
     /// Sum of every vault's free and reserved balance: what the program owes
-    /// its owners. Must always equal the program's own balance.
+    /// its owners. Must always equal the program's own balance whenever no
+    /// payment is in flight.
     pub fn total_owed(&self) -> u128 {
         self.vaults
             .values()
@@ -205,88 +260,153 @@ impl RailState {
             .fold(0u128, |acc, x| acc.saturating_add(x))
     }
 
-    /// Key used for `call_ref` replay protection. Vault payments are scoped
-    /// to the vault; direct payments are scoped to the payer.
-    pub fn call_ref_key(
-        vault_id: Option<VaultId>,
-        payer: ActorId,
-        call_ref: H256,
-    ) -> (Option<VaultId>, ActorId, H256) {
-        match vault_id {
-            Some(_) => (vault_id, ActorId::zero(), call_ref),
-            None => (None, payer, call_ref),
-        }
+    /// Whether `call_ref` was used on `vault_id` within the retention window,
+    /// or belongs to a payment still in flight.
+    pub fn vault_ref_used(&self, vault_id: VaultId, call_ref: H256) -> bool {
+        self.pending_refs.contains(&(vault_id, call_ref))
+            || self
+                .vault_receipts
+                .get(&vault_id)
+                .is_some_and(|q| q.iter().any(|r| r.call_ref == call_ref))
     }
 
-    /// Drops receipts older than the retention window, and the oldest ones
-    /// beyond the hard cap.
-    pub fn prune_receipts(&mut self, now: u32) {
-        while let Some(front) = self.receipts.front() {
-            let too_old = now.saturating_sub(front.block) > RECEIPT_RETENTION_BLOCKS;
-            let too_many = self.receipts.len() >= MAX_RETAINED_RECEIPTS;
-            if !(too_old || too_many) {
-                break;
-            }
-            let r = self.receipts.pop_front().expect("front exists");
-            let payer = r.agent;
-            self.call_refs
-                .remove(&Self::call_ref_key(r.vault_id, payer, r.call_ref));
-        }
+    pub fn vault_receipt(&self, vault_id: VaultId, call_ref: H256) -> Option<&Receipt> {
+        self.vault_receipts
+            .get(&vault_id)?
+            .iter()
+            .rev()
+            .find(|r| r.call_ref == call_ref)
     }
 
-    /// Stores a receipt and returns it. Caller has already checked the
-    /// `call_ref` is unused.
-    pub fn record_receipt(
+    pub fn direct_ref_used(&self, payer: ActorId, call_ref: H256) -> bool {
+        self.direct_index.contains_key(&(payer, call_ref))
+    }
+
+    pub fn direct_receipt(&self, payer: ActorId, call_ref: H256) -> Option<&Receipt> {
+        let id = *self.direct_index.get(&(payer, call_ref))?;
+        let first = self.direct_receipts.front()?.id;
+        self.direct_receipts
+            .get(usize::try_from(id.checked_sub(first)?).ok()?)
+            .filter(|r| r.id == id)
+    }
+
+    fn next_receipt(&mut self) -> ReceiptId {
+        let id = self.next_receipt_id;
+        self.next_receipt_id += 1;
+        id
+    }
+
+    /// Stores a receipt for a vault payment or draw and returns it. The
+    /// caller has already checked that `call_ref` is unused.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_vault_receipt(
         &mut self,
         kind: ReceiptKind,
-        vault_id: Option<VaultId>,
+        vault_id: VaultId,
+        tab_id: Option<TabId>,
         agent: ActorId,
         payee: ActorId,
         amount: u128,
         call_ref: H256,
         block: u32,
     ) -> Receipt {
-        self.prune_receipts(block);
-        let id = self.next_receipt_id;
-        self.next_receipt_id += 1;
+        let id = self.next_receipt();
         let receipt = Receipt {
             id,
             kind,
-            vault_id,
+            vault_id: Some(vault_id),
+            tab_id,
             agent,
             payee,
             amount,
             call_ref,
             block,
         };
-        self.call_refs
-            .insert(Self::call_ref_key(vault_id, agent, call_ref), id);
-        self.receipts.push_back(receipt.clone());
+        let ring = self.vault_receipts.entry(vault_id).or_default();
+        while let Some(front) = ring.front() {
+            let too_old = block.saturating_sub(front.block) > RECEIPT_RETENTION_BLOCKS;
+            if !(too_old || ring.len() >= MAX_RECEIPTS_PER_VAULT) {
+                break;
+            }
+            ring.pop_front();
+        }
+        ring.push_back(receipt.clone());
         receipt
     }
 
-    pub fn call_ref_used(&self, vault_id: Option<VaultId>, payer: ActorId, call_ref: H256) -> bool {
-        self.call_refs
-            .contains_key(&Self::call_ref_key(vault_id, payer, call_ref))
+    /// Stores a receipt for a `pay_direct` and returns it. The caller has
+    /// already checked that `call_ref` is unused by this payer.
+    pub fn record_direct_receipt(
+        &mut self,
+        payer: ActorId,
+        payee: ActorId,
+        amount: u128,
+        call_ref: H256,
+        block: u32,
+    ) -> Receipt {
+        while let Some(front) = self.direct_receipts.front() {
+            let too_old = block.saturating_sub(front.block) > RECEIPT_RETENTION_BLOCKS;
+            if !(too_old || self.direct_receipts.len() >= MAX_DIRECT_RECEIPTS) {
+                break;
+            }
+            let old = self.direct_receipts.pop_front().expect("front exists");
+            self.direct_index.remove(&(old.agent, old.call_ref));
+        }
+        let id = self.next_receipt();
+        let receipt = Receipt {
+            id,
+            kind: ReceiptKind::Direct,
+            vault_id: None,
+            tab_id: None,
+            agent: payer,
+            payee,
+            amount,
+            call_ref,
+            block,
+        };
+        self.direct_index.insert((payer, call_ref), id);
+        self.direct_receipts.push_back(receipt.clone());
+        receipt
+    }
+
+    /// Removes a vault and everything keyed by it. The caller has checked
+    /// that it holds nothing.
+    pub fn remove_vault(&mut self, vault_id: VaultId) {
+        if let Some(v) = self.vaults.remove(&vault_id)
+            && let Some(set) = self.vaults_by_owner.get_mut(&v.owner)
+        {
+            set.remove(&vault_id);
+            if set.is_empty() {
+                self.vaults_by_owner.remove(&v.owner);
+            }
+        }
+        let agents: Vec<ActorId> = self.agents_of(vault_id).collect();
+        for agent in agents {
+            self.mandates.remove(&(vault_id, agent));
+        }
+        self.vault_receipts.remove(&vault_id);
     }
 }
 
-/// Sends `amount` to `to` with zero gas. For a user account Vara delivers the
-/// value at once and skips the mailbox.
-pub fn send_value(to: ActorId, amount: u128) -> RailResult<()> {
-    if amount == 0 {
-        return Ok(());
-    }
-    ensure_transferable(amount)?;
-    sails_rs::gstd::msg::send_bytes_with_gas(to, [], 0, amount)
-        .map(|_| ())
-        .map_err(|_| RailError::TransferFailed)
+/// An actor that can receive value from the rail: not the zero address and
+/// not the rail itself (value sent to itself would be stranded).
+pub fn is_valid_counterparty(who: ActorId) -> bool {
+    who != ActorId::zero() && who != Syscall::program_id()
 }
 
 /// A non-zero value transfer must be at least the existential deposit.
 pub fn ensure_transferable(amount: u128) -> RailResult<()> {
     if amount != 0 && amount < Syscall::env_vars().existential_deposit {
         Err(RailError::BelowExistentialDeposit)
+    } else {
+        Ok(())
+    }
+}
+
+/// Fails if the current message carries value.
+pub fn ensure_no_value() -> RailResult<()> {
+    if Syscall::message_value() != 0 {
+        Err(RailError::UnexpectedValue)
     } else {
         Ok(())
     }

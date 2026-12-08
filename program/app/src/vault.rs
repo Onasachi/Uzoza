@@ -1,7 +1,10 @@
-//! Vault service: owners open vaults, deposit VARA and withdraw it.
+//! Vault service: owners open vaults, deposit VARA, withdraw it and close
+//! the vault.
 //!
-//! `withdraw` is the most important method in the program. It is never
-//! pausable, has no admin override, and always pays the vault owner.
+//! `withdraw` and `close_vault` are the most important methods in the
+//! program. They are never pausable, have no admin override, and only ever
+//! pay the vault owner: the value travels in the reply to the owner's own
+//! call.
 
 use crate::state::*;
 use sails_rs::{cell::RefCell, prelude::*};
@@ -26,6 +29,13 @@ pub enum VaultEvents {
         amount: u128,
         balance: u128,
     },
+    Closed {
+        vault_id: VaultId,
+        owner: ActorId,
+        /// Value returned to the owner: the remaining balance plus any
+        /// value attached to the close call.
+        returned: u128,
+    },
 }
 
 pub struct VaultService<'a> {
@@ -40,7 +50,8 @@ impl<'a> VaultService<'a> {
 
 #[service(events = VaultEvents)]
 impl VaultService<'_> {
-    /// Opens a vault owned by the caller, funded with any attached VARA.
+    /// Opens a vault owned by the caller, funded with the attached VARA.
+    /// A first deposit is required. Pausable.
     #[export(unwrap_result)]
     pub fn create_vault(&mut self) -> Result<VaultId, RailError> {
         let owner = Syscall::message_source();
@@ -48,8 +59,14 @@ impl VaultService<'_> {
         let vault_id = {
             let mut s = self.state.borrow_mut();
             s.ensure_not_paused()?;
+            if amount == 0 {
+                return Err(RailError::ZeroAmount);
+            }
             if amount > s.vault_cap {
                 return Err(RailError::VaultCapExceeded);
+            }
+            if s.vault_count_of(owner) >= MAX_VAULTS_PER_OWNER {
+                return Err(RailError::TooManyVaults);
             }
             let id = s.next_vault_id;
             s.next_vault_id += 1;
@@ -59,8 +76,10 @@ impl VaultService<'_> {
                     owner,
                     balance: amount,
                     reserved: 0,
+                    in_flight: 0,
                 },
             );
+            s.vaults_by_owner.entry(owner).or_default().insert(id);
             id
         };
         self.emit_event(VaultEvents::Created {
@@ -72,7 +91,7 @@ impl VaultService<'_> {
         Ok(vault_id)
     }
 
-    /// Adds the attached VARA to the vault. Owner only.
+    /// Adds the attached VARA to the vault. Owner only. Pausable.
     #[export(unwrap_result)]
     pub fn deposit(&mut self, vault_id: VaultId) -> Result<u128, RailError> {
         let caller = Syscall::message_source();
@@ -88,6 +107,7 @@ impl VaultService<'_> {
             let total = vault
                 .balance
                 .checked_add(vault.reserved)
+                .and_then(|t| t.checked_add(vault.in_flight))
                 .and_then(|t| t.checked_add(amount))
                 .ok_or(RailError::Overflow)?;
             if total > cap {
@@ -117,10 +137,7 @@ impl VaultService<'_> {
         amount: u128,
     ) -> Result<CommandReply<u128>, RailError> {
         let caller = Syscall::message_source();
-        if Syscall::message_value() != 0 {
-            // Value attached to a withdraw would be stranded; refuse it.
-            return Err(RailError::UnexpectedValue);
-        }
+        ensure_no_value()?;
         if amount == 0 {
             return Err(RailError::ZeroAmount);
         }
@@ -144,6 +161,40 @@ impl VaultService<'_> {
         Ok(CommandReply::new(balance).with_value(amount))
     }
 
+    /// Closes the vault, revokes every mandate on it and returns the whole
+    /// remaining balance to the owner in the reply.
+    ///
+    /// Owner only, never pausable. The vault must have no open tabs and no
+    /// payment in flight. A balance below the existential deposit cannot be
+    /// sent on its own: attach value to top it up and it all comes back in
+    /// the same reply.
+    #[export(unwrap_result)]
+    pub fn close_vault(&mut self, vault_id: VaultId) -> Result<CommandReply<u128>, RailError> {
+        let caller = Syscall::message_source();
+        let attached = Syscall::message_value();
+        let returned = {
+            let mut s = self.state.borrow_mut();
+            let vault = s.owned_vault_mut(vault_id, caller)?;
+            if vault.reserved != 0 || vault.in_flight != 0 {
+                return Err(RailError::VaultNotEmpty);
+            }
+            let returned = vault
+                .balance
+                .checked_add(attached)
+                .ok_or(RailError::Overflow)?;
+            ensure_transferable(returned)?;
+            s.remove_vault(vault_id);
+            returned
+        };
+        self.emit_event(VaultEvents::Closed {
+            vault_id,
+            owner: caller,
+            returned,
+        })
+        .expect("emit");
+        Ok(CommandReply::new(returned).with_value(returned))
+    }
+
     /// One vault, if it exists.
     #[export]
     pub fn vault(&self, vault_id: VaultId) -> Option<VaultInfo> {
@@ -153,12 +204,12 @@ impl VaultService<'_> {
     /// All vaults owned by `owner`.
     #[export]
     pub fn vaults_of(&self, owner: ActorId) -> Vec<(VaultId, VaultInfo)> {
-        self.state
-            .borrow()
-            .vaults
-            .iter()
-            .filter(|(_, v)| v.owner == owner)
-            .map(|(id, v)| (*id, v.clone()))
+        let s = self.state.borrow();
+        s.vaults_by_owner
+            .get(&owner)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| s.vaults.get(id).map(|v| (*id, v.clone())))
             .collect()
     }
 }

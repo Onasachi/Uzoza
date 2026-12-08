@@ -5,7 +5,12 @@ use sails_rs::{
     gtest::{System, constants::EXISTENTIAL_DEPOSIT},
     prelude::*,
 };
-use uzoza_rail_client::{UzozaRailClientCtors as _, UzozaRailClientProgram};
+use uzoza_rail_client::{
+    UzozaRailClient as _, UzozaRailClientCtors as _, UzozaRailClientProgram,
+    admin::Admin as _,
+    mandate::{Mandate as _, MandateTerms},
+    vault::Vault as _,
+};
 
 pub const ADMIN: u64 = 100;
 pub const OWNER: u64 = 101;
@@ -14,6 +19,7 @@ pub const PAYEE: u64 = 103;
 pub const STRANGER: u64 = 104;
 pub const PAYEE_2: u64 = 105;
 pub const OWNER_2: u64 = 106;
+pub const AGENT_2: u64 = 107;
 
 pub const VARA: u128 = 1_000_000_000_000;
 pub const ED: u128 = EXISTENTIAL_DEPOSIT;
@@ -32,7 +38,7 @@ impl Ctx {
     pub async fn new() -> Self {
         let system = System::new();
         system.init_logger_with_default_filter("gwasm=warn,gtest=warn,sails=warn");
-        for who in [ADMIN, OWNER, AGENT, STRANGER, OWNER_2] {
+        for who in [ADMIN, OWNER, AGENT, STRANGER, OWNER_2, AGENT_2] {
             system.mint_to(who, 1_000_000 * VARA);
         }
         let code_id = system.submit_code(uzoza_rail::WASM_BINARY);
@@ -69,10 +75,59 @@ impl Ctx {
         self.env.system().block_height()
     }
 
-    /// Advances the chain by `n` blocks.
+    /// Advances the chain by `n` blocks, processing messages.
     pub fn skip_blocks(&self, n: u32) {
         for _ in 0..n {
             self.env.run_next_block();
+        }
+    }
+
+    /// Advances the chain by `n` blocks quickly. Only use when no message is
+    /// waiting to be processed.
+    pub fn fast_forward(&self, n: u32) {
+        self.env.system().run_scheduled_tasks(n);
+    }
+
+    /// Asserts the core invariant: what the program owes equals what it holds.
+    pub async fn assert_solvent(&self) {
+        let owed = self.as_(STRANGER).admin().total_owed().await.unwrap();
+        assert_eq!(
+            owed,
+            self.program_balance(),
+            "total_owed != program balance"
+        );
+    }
+
+    /// Opens a vault for `owner` holding `amount`.
+    pub async fn vault_for(&self, owner: u64, amount: u128) -> u64 {
+        self.as_(owner)
+            .vault()
+            .create_vault()
+            .with_value(amount)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Grants `agent` a mandate on `vault_id`.
+    pub async fn grant(&self, vault_id: u64, agent: u64, terms: MandateTerms) {
+        self.as_(OWNER)
+            .mandate()
+            .grant(vault_id, agent.into(), terms)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// Mandate terms with generous caps, paying `payees`, valid for 1,000 blocks.
+    pub fn terms(&self, payees: &[u64]) -> MandateTerms {
+        MandateTerms {
+            per_payment_cap: 5 * VARA,
+            period_cap: 20 * VARA,
+            period_blocks: 100,
+            lifetime_cap: 1_000 * VARA,
+            expires_at: self.block() + 1_000,
+            payees: payees.iter().map(|p| ActorId::from(*p)).collect(),
         }
     }
 }

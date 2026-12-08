@@ -69,8 +69,8 @@ pub mod io {
 pub mod vault {
     use super::*;
 
-    /// Business errors returned to callers. Every rejected call reverts all
-    /// state changes it made.
+    /// Business errors returned to callers. A call that returns one of these
+    /// makes no state change and moves no value.
     #[sails_rs::sails_type(crate = sails_rs)]
     #[derive(PartialEq, Clone, Debug)]
     pub enum RailError {
@@ -80,7 +80,7 @@ pub mod vault {
         VaultNotFound,
         /// Caller is not the owner of this vault.
         NotVaultOwner,
-        /// A deposit or create call carried no value.
+        /// The call needs a non-zero amount (or attached value).
         ZeroAmount,
         /// The deposit would take the vault above the beta per-vault cap.
         VaultCapExceeded,
@@ -96,8 +96,9 @@ pub mod vault {
         MandateNotFound,
         /// The mandate's `expires_at` block has passed.
         MandateExpired,
-        /// The mandate is malformed (zero caps, zero period, expiry in the past,
-        /// per-payment cap above period cap, or too many payees).
+        /// The mandate terms are malformed: a zero cap or period, an expiry in
+        /// the past, a per-payment cap above the period or lifetime cap, or no
+        /// payees / too many payees.
         InvalidMandate,
         /// The payee is not on the mandate's whitelist.
         PayeeNotAllowed,
@@ -105,14 +106,26 @@ pub mod vault {
         PerPaymentCapExceeded,
         /// The amount does not fit in what is left of the period budget.
         PeriodBudgetExceeded,
-        /// This `call_ref` was already used on this vault.
+        /// This `call_ref` was already used on this vault (or by this payer).
         DuplicateCallRef,
-        /// The caller is the vault owner; owners cannot be agents on their own vault.
+        /// The vault owner cannot also be an agent on their own vault.
         OwnerCannotBeAgent,
         /// Value was attached to a call that does not take value.
         UnexpectedValue,
         /// Arithmetic overflow.
         Overflow,
+        /// The owner already holds the maximum number of vaults.
+        TooManyVaults,
+        /// The vault already has the maximum number of agents.
+        TooManyAgents,
+        /// The agent is the zero address or the rail program itself.
+        InvalidAgent,
+        /// A payee is the zero address or the rail program itself.
+        InvalidPayee,
+        /// The amount does not fit in what is left of the mandate's lifetime cap.
+        LifetimeCapExceeded,
+        /// The vault still holds funds, reservations or payments in flight.
+        VaultNotEmpty,
     }
     /// One owner's pot of VARA.
     #[sails_rs::sails_type(crate = sails_rs)]
@@ -121,16 +134,30 @@ pub mod vault {
         pub owner: ActorId,
         /// Free balance: what can be paid out or withdrawn right now.
         pub balance: u128,
-        /// Amount reserved in open tabs. Counted separately so the invariant
-        /// `sum(balance + reserved) == program balance` stays checkable.
+        /// Amount reserved in open tabs, including drawn but unsettled amounts.
         pub reserved: u128,
+        /// Amount sent to payees whose delivery is not yet confirmed. It is
+        /// re-credited to `balance` if the transfer bounces.
+        pub in_flight: u128,
     }
 
     pub trait Vault {
         type Env: sails_rs::client::GearEnv;
-        /// Opens a vault owned by the caller, funded with any attached VARA.
+        /// Closes the vault, revokes every mandate on it and returns the whole
+        /// remaining balance to the owner in the reply.
+        ///
+        /// Owner only, never pausable. The vault must have no open tabs and no
+        /// payment in flight. A balance below the existential deposit cannot be
+        /// sent on its own: attach value to top it up and it all comes back in
+        /// the same reply.
+        fn close_vault(
+            &mut self,
+            vault_id: u64,
+        ) -> sails_rs::client::PendingCall<io::CloseVault, Self::Env>;
+        /// Opens a vault owned by the caller, funded with the attached VARA.
+        /// A first deposit is required. Pausable.
         fn create_vault(&mut self) -> sails_rs::client::PendingCall<io::CreateVault, Self::Env>;
-        /// Adds the attached VARA to the vault. Owner only.
+        /// Adds the attached VARA to the vault. Owner only. Pausable.
         fn deposit(
             &mut self,
             vault_id: u64,
@@ -158,11 +185,17 @@ pub mod vault {
 
     impl sails_rs::client::Identifiable for VaultImpl {
         const INTERFACE_ID: sails_rs::InterfaceId =
-            sails_rs::InterfaceId::from_bytes_8([214, 181, 46, 102, 176, 202, 207, 26]);
+            sails_rs::InterfaceId::from_bytes_8([74, 176, 39, 148, 221, 240, 79, 93]);
     }
 
     impl<E: sails_rs::client::GearEnv> Vault for sails_rs::client::Service<VaultImpl, E> {
         type Env = E;
+        fn close_vault(
+            &mut self,
+            vault_id: u64,
+        ) -> sails_rs::client::PendingCall<io::CloseVault, Self::Env> {
+            self.pending_call((vault_id,))
+        }
         fn create_vault(&mut self) -> sails_rs::client::PendingCall<io::CreateVault, Self::Env> {
             self.pending_call(())
         }
@@ -192,11 +225,12 @@ pub mod vault {
 
     pub mod io {
         use super::*;
-        sails_rs::io_struct_impl!(CreateVault () -> u64 | super::RailError, 0, <super::VaultImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(Deposit (vault_id: u64) -> u128 | super::RailError, 1, <super::VaultImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(Vault (vault_id: u64) -> super::Option<super::VaultInfo, >, 2, <super::VaultImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(VaultsOf (owner: ActorId) -> Vec<(u64, super::VaultInfo, )>, 3, <super::VaultImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(Withdraw (vault_id: u64, amount: u128) -> u128 | super::RailError, 4, <super::VaultImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(CloseVault (vault_id: u64) -> u128 | super::RailError, 0, <super::VaultImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(CreateVault () -> u64 | super::RailError, 1, <super::VaultImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(Deposit (vault_id: u64) -> u128 | super::RailError, 2, <super::VaultImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(Vault (vault_id: u64) -> super::Option<super::VaultInfo, >, 3, <super::VaultImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(VaultsOf (owner: ActorId) -> Vec<(u64, super::VaultInfo, )>, 4, <super::VaultImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(Withdraw (vault_id: u64, amount: u128) -> u128 | super::RailError, 5, <super::VaultImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -206,18 +240,26 @@ pub mod vault {
         #[derive(PartialEq, Debug)]
         pub enum VaultEvents {
             #[codec(index = 0)]
+            Closed {
+                vault_id: u64,
+                owner: ActorId,
+                /// Value returned to the owner: the remaining balance plus any
+                /// value attached to the close call.
+                returned: u128,
+            },
+            #[codec(index = 1)]
             Created {
                 vault_id: u64,
                 owner: ActorId,
                 amount: u128,
             },
-            #[codec(index = 1)]
+            #[codec(index = 2)]
             Deposited {
                 vault_id: u64,
                 amount: u128,
                 balance: u128,
             },
-            #[codec(index = 2)]
+            #[codec(index = 3)]
             Withdrawn {
                 vault_id: u64,
                 to: ActorId,
@@ -229,9 +271,10 @@ pub mod vault {
         impl VaultEvents {
             pub fn entry_id(&self) -> u16 {
                 match self {
-                    Self::Created { .. } => 0,
-                    Self::Deposited { .. } => 1,
-                    Self::Withdrawn { .. } => 2,
+                    Self::Closed { .. } => 0,
+                    Self::Created { .. } => 1,
+                    Self::Deposited { .. } => 2,
+                    Self::Withdrawn { .. } => 3,
                 }
             }
         }
@@ -269,14 +312,18 @@ pub mod mandate {
         pub period_cap: u128,
         /// Period length in blocks. Rolls over lazily on the next payment.
         pub period_blocks: u32,
-        /// Block number after which the agent key stops working.
+        /// Most the agent can ever spend under this mandate, across all periods.
+        pub lifetime_cap: u128,
+        /// Block number from which the agent key stops working.
         pub expires_at: u32,
-        /// Whitelisted payee accounts or program ids, at most [`MAX_PAYEES`].
+        /// Whitelisted payee accounts, sorted, at most [`MAX_PAYEES`].
         pub payees: Vec<ActorId>,
         /// Block the current period started at.
         pub period_start: u32,
         /// Amount spent in the current period.
         pub spent_in_period: u128,
+        /// Amount spent over the mandate's life.
+        pub spent_total: u128,
     }
     /// A mandate as seen by a client: its terms plus how much is left now.
     #[sails_rs::sails_type(crate = sails_rs)]
@@ -284,8 +331,10 @@ pub mod mandate {
     pub struct MandateStatus {
         pub mandate: MandateRecord,
         /// What the agent can still spend in the current period, taking a
-        /// rollover into account, ignoring the vault balance.
+        /// rollover and the lifetime cap into account, ignoring the vault balance.
         pub remaining_in_period: u128,
+        /// What the agent can still spend over the mandate's life.
+        pub remaining_lifetime: u128,
         /// Block at which the current period ends.
         pub period_ends_at: u32,
         pub expired: bool,
@@ -297,11 +346,12 @@ pub mod mandate {
         pub per_payment_cap: u128,
         pub period_cap: u128,
         pub period_blocks: u32,
+        pub lifetime_cap: u128,
         pub expires_at: u32,
         pub payees: Vec<ActorId>,
     }
-    /// Business errors returned to callers. Every rejected call reverts all
-    /// state changes it made.
+    /// Business errors returned to callers. A call that returns one of these
+    /// makes no state change and moves no value.
     #[sails_rs::sails_type(crate = sails_rs)]
     #[derive(PartialEq, Clone, Debug)]
     pub enum RailError {
@@ -311,7 +361,7 @@ pub mod mandate {
         VaultNotFound,
         /// Caller is not the owner of this vault.
         NotVaultOwner,
-        /// A deposit or create call carried no value.
+        /// The call needs a non-zero amount (or attached value).
         ZeroAmount,
         /// The deposit would take the vault above the beta per-vault cap.
         VaultCapExceeded,
@@ -327,8 +377,9 @@ pub mod mandate {
         MandateNotFound,
         /// The mandate's `expires_at` block has passed.
         MandateExpired,
-        /// The mandate is malformed (zero caps, zero period, expiry in the past,
-        /// per-payment cap above period cap, or too many payees).
+        /// The mandate terms are malformed: a zero cap or period, an expiry in
+        /// the past, a per-payment cap above the period or lifetime cap, or no
+        /// payees / too many payees.
         InvalidMandate,
         /// The payee is not on the mandate's whitelist.
         PayeeNotAllowed,
@@ -336,14 +387,26 @@ pub mod mandate {
         PerPaymentCapExceeded,
         /// The amount does not fit in what is left of the period budget.
         PeriodBudgetExceeded,
-        /// This `call_ref` was already used on this vault.
+        /// This `call_ref` was already used on this vault (or by this payer).
         DuplicateCallRef,
-        /// The caller is the vault owner; owners cannot be agents on their own vault.
+        /// The vault owner cannot also be an agent on their own vault.
         OwnerCannotBeAgent,
         /// Value was attached to a call that does not take value.
         UnexpectedValue,
         /// Arithmetic overflow.
         Overflow,
+        /// The owner already holds the maximum number of vaults.
+        TooManyVaults,
+        /// The vault already has the maximum number of agents.
+        TooManyAgents,
+        /// The agent is the zero address or the rail program itself.
+        InvalidAgent,
+        /// A payee is the zero address or the rail program itself.
+        InvalidPayee,
+        /// The amount does not fit in what is left of the mandate's lifetime cap.
+        LifetimeCapExceeded,
+        /// The vault still holds funds, reservations or payments in flight.
+        VaultNotEmpty,
     }
 
     pub trait Mandate {
@@ -354,7 +417,8 @@ pub mod mandate {
             vault_id: u64,
         ) -> sails_rs::client::PendingCall<io::AgentsOf, Self::Env>;
         /// Authorises `agent` to spend from `vault_id` under `terms`. Replaces any
-        /// existing mandate for that agent, resetting its period. Owner only.
+        /// existing mandate for that agent, resetting its spend counters. Owner
+        /// only. Allowed while paused, since it moves no value.
         fn grant(
             &mut self,
             vault_id: u64,
@@ -385,7 +449,7 @@ pub mod mandate {
 
     impl sails_rs::client::Identifiable for MandateImpl {
         const INTERFACE_ID: sails_rs::InterfaceId =
-            sails_rs::InterfaceId::from_bytes_8([1, 103, 10, 97, 4, 128, 50, 247]);
+            sails_rs::InterfaceId::from_bytes_8([121, 144, 15, 149, 156, 223, 171, 225]);
     }
 
     impl<E: sails_rs::client::GearEnv> Mandate for sails_rs::client::Service<MandateImpl, E> {
@@ -483,8 +547,8 @@ pub mod mandate {
 pub mod pay {
     use super::*;
 
-    /// Business errors returned to callers. Every rejected call reverts all
-    /// state changes it made.
+    /// Business errors returned to callers. A call that returns one of these
+    /// makes no state change and moves no value.
     #[sails_rs::sails_type(crate = sails_rs)]
     #[derive(PartialEq, Clone, Debug)]
     pub enum RailError {
@@ -494,7 +558,7 @@ pub mod pay {
         VaultNotFound,
         /// Caller is not the owner of this vault.
         NotVaultOwner,
-        /// A deposit or create call carried no value.
+        /// The call needs a non-zero amount (or attached value).
         ZeroAmount,
         /// The deposit would take the vault above the beta per-vault cap.
         VaultCapExceeded,
@@ -510,8 +574,9 @@ pub mod pay {
         MandateNotFound,
         /// The mandate's `expires_at` block has passed.
         MandateExpired,
-        /// The mandate is malformed (zero caps, zero period, expiry in the past,
-        /// per-payment cap above period cap, or too many payees).
+        /// The mandate terms are malformed: a zero cap or period, an expiry in
+        /// the past, a per-payment cap above the period or lifetime cap, or no
+        /// payees / too many payees.
         InvalidMandate,
         /// The payee is not on the mandate's whitelist.
         PayeeNotAllowed,
@@ -519,14 +584,26 @@ pub mod pay {
         PerPaymentCapExceeded,
         /// The amount does not fit in what is left of the period budget.
         PeriodBudgetExceeded,
-        /// This `call_ref` was already used on this vault.
+        /// This `call_ref` was already used on this vault (or by this payer).
         DuplicateCallRef,
-        /// The caller is the vault owner; owners cannot be agents on their own vault.
+        /// The vault owner cannot also be an agent on their own vault.
         OwnerCannotBeAgent,
         /// Value was attached to a call that does not take value.
         UnexpectedValue,
         /// Arithmetic overflow.
         Overflow,
+        /// The owner already holds the maximum number of vaults.
+        TooManyVaults,
+        /// The vault already has the maximum number of agents.
+        TooManyAgents,
+        /// The agent is the zero address or the rail program itself.
+        InvalidAgent,
+        /// A payee is the zero address or the rail program itself.
+        InvalidPayee,
+        /// The amount does not fit in what is left of the mandate's lifetime cap.
+        LifetimeCapExceeded,
+        /// The vault still holds funds, reservations or payments in flight.
+        VaultNotEmpty,
     }
     /// The record of one payment. Mirrored by the `Paid` / `Drawn` events.
     #[sails_rs::sails_type(crate = sails_rs)]
@@ -536,6 +613,8 @@ pub mod pay {
         pub kind: ReceiptKind,
         /// `None` for `pay_direct`.
         pub vault_id: Option<u64>,
+        /// `Some` for tab draws.
+        pub tab_id: Option<u64>,
         /// Who signed the payment: agent key, direct payer, or the provider for draws.
         pub agent: ActorId,
         pub payee: ActorId,
@@ -556,7 +635,7 @@ pub mod pay {
 
     pub trait Pay {
         type Env: sails_rs::client::GearEnv;
-        /// The recent `pay_direct` receipt from `payer` for `call_ref`.
+        /// The retained `pay_direct` receipt from `payer` for `call_ref`.
         fn direct_receipt_for(
             &self,
             payer: ActorId,
@@ -578,17 +657,15 @@ pub mod pay {
             payee: ActorId,
             call_ref: H256,
         ) -> sails_rs::client::PendingCall<io::PayDirect, Self::Env>;
-        /// A retained receipt by id.
-        fn receipt(&self, id: u64) -> sails_rs::client::PendingCall<io::Receipt, Self::Env>;
-        /// The recent receipt for `call_ref` on `vault_id`, if still retained.
+        /// The retained receipt for `call_ref` on `vault_id`, if any.
         /// Lets a provider program confirm a payment with a query.
         fn receipt_for(
             &self,
             vault_id: u64,
             call_ref: H256,
         ) -> sails_rs::client::PendingCall<io::ReceiptFor, Self::Env>;
-        /// Up to `limit` most recent retained receipts touching `vault_id`,
-        /// newest first.
+        /// Up to `limit` (at most 100) most recent retained receipts of
+        /// `vault_id`, newest first.
         fn recent_receipts(
             &self,
             vault_id: u64,
@@ -600,7 +677,7 @@ pub mod pay {
 
     impl sails_rs::client::Identifiable for PayImpl {
         const INTERFACE_ID: sails_rs::InterfaceId =
-            sails_rs::InterfaceId::from_bytes_8([245, 16, 159, 248, 115, 39, 205, 179]);
+            sails_rs::InterfaceId::from_bytes_8([93, 72, 203, 132, 141, 124, 125, 75]);
     }
 
     impl<E: sails_rs::client::GearEnv> Pay for sails_rs::client::Service<PayImpl, E> {
@@ -628,9 +705,6 @@ pub mod pay {
         ) -> sails_rs::client::PendingCall<io::PayDirect, Self::Env> {
             self.pending_call((payee, call_ref))
         }
-        fn receipt(&self, id: u64) -> sails_rs::client::PendingCall<io::Receipt, Self::Env> {
-            self.pending_call((id,))
-        }
         fn receipt_for(
             &self,
             vault_id: u64,
@@ -652,9 +726,8 @@ pub mod pay {
         sails_rs::io_struct_impl!(DirectReceiptFor (payer: ActorId, call_ref: H256) -> super::Option<super::Receipt, >, 0, <super::PayImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
         sails_rs::io_struct_impl!(Pay (vault_id: u64, payee: ActorId, amount: u128, call_ref: H256) -> super::Receipt | super::RailError, 1, <super::PayImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
         sails_rs::io_struct_impl!(PayDirect (payee: ActorId, call_ref: H256) -> super::Receipt | super::RailError, 2, <super::PayImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(Receipt (id: u64) -> super::Option<super::Receipt, >, 3, <super::PayImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(ReceiptFor (vault_id: u64, call_ref: H256) -> super::Option<super::Receipt, >, 4, <super::PayImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(RecentReceipts (vault_id: u64, limit: u32) -> Vec<super::Receipt>, 5, <super::PayImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(ReceiptFor (vault_id: u64, call_ref: H256) -> super::Option<super::Receipt, >, 3, <super::PayImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(RecentReceipts (vault_id: u64, limit: u32) -> Vec<super::Receipt>, 4, <super::PayImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -699,7 +772,7 @@ pub mod pay {
 pub mod admin {
     use super::*;
 
-    /// Read-only snapshot of program-wide settings.
+    /// Read-only snapshot of program-wide settings and limits.
     #[sails_rs::sails_type(crate = sails_rs)]
     #[derive(PartialEq, Clone, Debug)]
     pub struct RailConfig {
@@ -707,10 +780,13 @@ pub mod admin {
         pub paused: bool,
         pub vault_cap: u128,
         pub max_payees: u32,
+        pub max_vaults_per_owner: u32,
+        pub max_agents_per_vault: u32,
+        pub max_receipts_per_vault: u32,
         pub receipt_retention_blocks: u32,
     }
-    /// Business errors returned to callers. Every rejected call reverts all
-    /// state changes it made.
+    /// Business errors returned to callers. A call that returns one of these
+    /// makes no state change and moves no value.
     #[sails_rs::sails_type(crate = sails_rs)]
     #[derive(PartialEq, Clone, Debug)]
     pub enum RailError {
@@ -720,7 +796,7 @@ pub mod admin {
         VaultNotFound,
         /// Caller is not the owner of this vault.
         NotVaultOwner,
-        /// A deposit or create call carried no value.
+        /// The call needs a non-zero amount (or attached value).
         ZeroAmount,
         /// The deposit would take the vault above the beta per-vault cap.
         VaultCapExceeded,
@@ -736,8 +812,9 @@ pub mod admin {
         MandateNotFound,
         /// The mandate's `expires_at` block has passed.
         MandateExpired,
-        /// The mandate is malformed (zero caps, zero period, expiry in the past,
-        /// per-payment cap above period cap, or too many payees).
+        /// The mandate terms are malformed: a zero cap or period, an expiry in
+        /// the past, a per-payment cap above the period or lifetime cap, or no
+        /// payees / too many payees.
         InvalidMandate,
         /// The payee is not on the mandate's whitelist.
         PayeeNotAllowed,
@@ -745,14 +822,26 @@ pub mod admin {
         PerPaymentCapExceeded,
         /// The amount does not fit in what is left of the period budget.
         PeriodBudgetExceeded,
-        /// This `call_ref` was already used on this vault.
+        /// This `call_ref` was already used on this vault (or by this payer).
         DuplicateCallRef,
-        /// The caller is the vault owner; owners cannot be agents on their own vault.
+        /// The vault owner cannot also be an agent on their own vault.
         OwnerCannotBeAgent,
         /// Value was attached to a call that does not take value.
         UnexpectedValue,
         /// Arithmetic overflow.
         Overflow,
+        /// The owner already holds the maximum number of vaults.
+        TooManyVaults,
+        /// The vault already has the maximum number of agents.
+        TooManyAgents,
+        /// The agent is the zero address or the rail program itself.
+        InvalidAgent,
+        /// A payee is the zero address or the rail program itself.
+        InvalidPayee,
+        /// The amount does not fit in what is left of the mandate's lifetime cap.
+        LifetimeCapExceeded,
+        /// The vault still holds funds, reservations or payments in flight.
+        VaultNotEmpty,
     }
 
     pub trait Admin {
@@ -763,7 +852,8 @@ pub mod admin {
         /// Removes the admin role for good. The program is left unpaused so
         /// that renouncing can never freeze payments.
         fn renounce(&mut self) -> sails_rs::client::PendingCall<io::Renounce, Self::Env>;
-        /// What the program owes all vault owners. Equals the program balance.
+        /// What the program owes all vault owners. Equals the program balance
+        /// whenever no payment is in flight.
         fn total_owed(&self) -> sails_rs::client::PendingCall<io::TotalOwed, Self::Env>;
         fn unpause(&mut self) -> sails_rs::client::PendingCall<io::Unpause, Self::Env>;
     }
@@ -772,7 +862,7 @@ pub mod admin {
 
     impl sails_rs::client::Identifiable for AdminImpl {
         const INTERFACE_ID: sails_rs::InterfaceId =
-            sails_rs::InterfaceId::from_bytes_8([43, 133, 233, 38, 60, 102, 200, 164]);
+            sails_rs::InterfaceId::from_bytes_8([48, 79, 44, 172, 49, 241, 60, 6]);
     }
 
     impl<E: sails_rs::client::GearEnv> Admin for sails_rs::client::Service<AdminImpl, E> {

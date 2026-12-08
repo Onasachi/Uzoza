@@ -27,8 +27,10 @@ pub enum MandateEvents {
 pub struct MandateStatus {
     pub mandate: MandateRecord,
     /// What the agent can still spend in the current period, taking a
-    /// rollover into account, ignoring the vault balance.
+    /// rollover and the lifetime cap into account, ignoring the vault balance.
     pub remaining_in_period: u128,
+    /// What the agent can still spend over the mandate's life.
+    pub remaining_lifetime: u128,
     /// Block at which the current period ends.
     pub period_ends_at: u32,
     pub expired: bool,
@@ -44,11 +46,13 @@ impl<'a> MandateService<'a> {
     }
 }
 
-/// Checks the terms an owner proposes.
+/// Checks the shape of the terms an owner proposes. Payee identity is
+/// checked separately by [`validate_payees`].
 pub fn validate_terms(terms: &MandateTerms, now: u32) -> RailResult<()> {
     let ok = terms.per_payment_cap > 0
         && terms.period_cap > 0
         && terms.per_payment_cap <= terms.period_cap
+        && terms.per_payment_cap <= terms.lifetime_cap
         && terms.period_blocks > 0
         && terms.expires_at > now
         && !terms.payees.is_empty()
@@ -57,6 +61,15 @@ pub fn validate_terms(terms: &MandateTerms, now: u32) -> RailResult<()> {
         Ok(())
     } else {
         Err(RailError::InvalidMandate)
+    }
+}
+
+/// No payee may be the zero address or the rail itself.
+pub fn validate_payees(payees: &[ActorId]) -> RailResult<()> {
+    if payees.iter().all(|p| is_valid_counterparty(*p)) {
+        Ok(())
+    } else {
+        Err(RailError::InvalidPayee)
     }
 }
 
@@ -75,19 +88,54 @@ impl MandateRecord {
         }
     }
 
+    pub fn remaining_lifetime(&self) -> u128 {
+        self.lifetime_cap.saturating_sub(self.spent_total)
+    }
+
+    /// What can be spent now: the smaller of the period and lifetime budgets.
     pub fn remaining_in_period(&self) -> u128 {
-        self.period_cap.saturating_sub(self.spent_in_period)
+        self.period_cap
+            .saturating_sub(self.spent_in_period)
+            .min(self.remaining_lifetime())
     }
 
     pub fn is_expired(&self, now: u32) -> bool {
         now >= self.expires_at
+    }
+
+    /// Checks `amount` against the per-payment, period and lifetime caps,
+    /// rolling the period first, and records the spend if it fits.
+    pub fn spend(&mut self, amount: u128, now: u32) -> RailResult<()> {
+        if amount > self.per_payment_cap {
+            return Err(RailError::PerPaymentCapExceeded);
+        }
+        self.roll_period(now);
+        if amount > self.remaining_lifetime() {
+            return Err(RailError::LifetimeCapExceeded);
+        }
+        if amount > self.period_cap.saturating_sub(self.spent_in_period) {
+            return Err(RailError::PeriodBudgetExceeded);
+        }
+        self.spent_in_period += amount;
+        self.spent_total += amount;
+        Ok(())
+    }
+
+    /// Gives back a spend that did not go through. Only the current period's
+    /// budget is restored; a spend from an earlier period stays spent there.
+    pub fn refund(&mut self, amount: u128, spent_at: u32) {
+        self.spent_total = self.spent_total.saturating_sub(amount);
+        if spent_at >= self.period_start {
+            self.spent_in_period = self.spent_in_period.saturating_sub(amount);
+        }
     }
 }
 
 #[service(events = MandateEvents)]
 impl MandateService<'_> {
     /// Authorises `agent` to spend from `vault_id` under `terms`. Replaces any
-    /// existing mandate for that agent, resetting its period. Owner only.
+    /// existing mandate for that agent, resetting its spend counters. Owner
+    /// only. Allowed while paused, since it moves no value.
     #[export(unwrap_result)]
     pub fn grant(
         &mut self,
@@ -97,15 +145,21 @@ impl MandateService<'_> {
     ) -> Result<(), RailError> {
         let caller = Syscall::message_source();
         let now = Syscall::block_height();
-        if Syscall::message_value() != 0 {
-            return Err(RailError::UnexpectedValue);
-        }
+        ensure_no_value()?;
         validate_terms(&terms, now)?;
+        validate_payees(&terms.payees)?;
+        if !is_valid_counterparty(agent) {
+            return Err(RailError::InvalidAgent);
+        }
         {
             let mut s = self.state.borrow_mut();
             let vault = s.owned_vault_mut(vault_id, caller)?;
             if vault.owner == agent {
                 return Err(RailError::OwnerCannotBeAgent);
+            }
+            let replacing = s.mandates.contains_key(&(vault_id, agent));
+            if !replacing && s.agents_of(vault_id).count() >= MAX_AGENTS_PER_VAULT {
+                return Err(RailError::TooManyAgents);
             }
             let mut payees = terms.payees.clone();
             payees.sort();
@@ -116,10 +170,12 @@ impl MandateService<'_> {
                     per_payment_cap: terms.per_payment_cap,
                     period_cap: terms.period_cap,
                     period_blocks: terms.period_blocks,
+                    lifetime_cap: terms.lifetime_cap,
                     expires_at: terms.expires_at,
                     payees,
                     period_start: now,
                     spent_in_period: 0,
+                    spent_total: 0,
                 },
             );
         }
@@ -137,9 +193,7 @@ impl MandateService<'_> {
     #[export(unwrap_result)]
     pub fn revoke(&mut self, vault_id: VaultId, agent: ActorId) -> Result<(), RailError> {
         let caller = Syscall::message_source();
-        if Syscall::message_value() != 0 {
-            return Err(RailError::UnexpectedValue);
-        }
+        ensure_no_value()?;
         {
             let mut s = self.state.borrow_mut();
             s.owned_vault_mut(vault_id, caller)?;
@@ -162,6 +216,7 @@ impl MandateService<'_> {
             m.roll_period(now);
             MandateStatus {
                 remaining_in_period: m.remaining_in_period(),
+                remaining_lifetime: m.remaining_lifetime(),
                 period_ends_at: m.period_start.saturating_add(m.period_blocks),
                 expired: m.is_expired(now),
                 mandate: m,
@@ -184,13 +239,7 @@ impl MandateService<'_> {
     /// Every agent with a mandate on `vault_id`.
     #[export]
     pub fn agents_of(&self, vault_id: VaultId) -> Vec<ActorId> {
-        self.state
-            .borrow()
-            .mandates
-            .keys()
-            .filter(|(v, _)| *v == vault_id)
-            .map(|(_, a)| *a)
-            .collect()
+        self.state.borrow().agents_of(vault_id).collect()
     }
 }
 
@@ -203,8 +252,24 @@ mod tests {
             per_payment_cap: 10,
             period_cap: 100,
             period_blocks: 50,
+            lifetime_cap: 250,
             expires_at: 1_000,
             payees: vec![ActorId::from(7)],
+        }
+    }
+
+    fn record() -> MandateRecord {
+        let t = terms();
+        MandateRecord {
+            per_payment_cap: t.per_payment_cap,
+            period_cap: t.period_cap,
+            period_blocks: t.period_blocks,
+            lifetime_cap: t.lifetime_cap,
+            expires_at: t.expires_at,
+            payees: t.payees,
+            period_start: 0,
+            spent_in_period: 0,
+            spent_total: 0,
         }
     }
 
@@ -215,37 +280,96 @@ mod tests {
 
     #[test]
     fn invalid_terms_rejected() {
-        let cases: [fn(&mut MandateTerms); 7] = [
+        let cases: [fn(&mut MandateTerms); 9] = [
             |t| t.per_payment_cap = 0,
             |t| t.period_cap = 0,
             |t| t.per_payment_cap = 101,
+            |t| t.lifetime_cap = 9,
             |t| t.period_blocks = 0,
             |t| t.expires_at = 10,
+            |t| t.expires_at = 9,
             |t| t.payees.clear(),
             |t| t.payees = (0..33u64).map(ActorId::from).collect(),
         ];
-        for f in cases {
+        for (i, f) in cases.into_iter().enumerate() {
             let mut t = terms();
             f(&mut t);
-            assert_eq!(validate_terms(&t, 10), Err(RailError::InvalidMandate));
+            assert_eq!(
+                validate_terms(&t, 10),
+                Err(RailError::InvalidMandate),
+                "case {i}"
+            );
         }
     }
 
     #[test]
+    fn exactly_max_payees_is_valid() {
+        let mut t = terms();
+        t.payees = (1..=MAX_PAYEES as u64).map(ActorId::from).collect();
+        assert_eq!(validate_terms(&t, 10), Ok(()));
+    }
+
+    #[test]
     fn period_rolls_over_lazily_and_aligned() {
-        let mut m = MandateRecord {
-            per_payment_cap: 10,
-            period_cap: 100,
-            period_blocks: 50,
-            expires_at: 1_000,
-            payees: vec![],
-            period_start: 0,
-            spent_in_period: 90,
-        };
+        let mut m = record();
+        m.spent_in_period = 90;
         m.roll_period(49);
         assert_eq!(m.spent_in_period, 90);
         m.roll_period(120);
         assert_eq!(m.spent_in_period, 0);
         assert_eq!(m.period_start, 100);
+    }
+
+    #[test]
+    fn roll_period_near_u32_max_does_not_overflow() {
+        let mut m = record();
+        m.period_blocks = u32::MAX;
+        m.period_start = 5;
+        m.roll_period(u32::MAX);
+        assert_eq!(m.period_start, 5);
+        m.period_blocks = 7;
+        m.spent_in_period = 3;
+        m.roll_period(u32::MAX);
+        assert_eq!((u32::MAX - m.period_start) % 7, (u32::MAX - 5) % 7);
+        assert!(u32::MAX - m.period_start < 7);
+        assert_eq!(m.spent_in_period, 0);
+    }
+
+    #[test]
+    fn spend_checks_caps_in_order() {
+        let mut m = record();
+        assert_eq!(m.spend(11, 0), Err(RailError::PerPaymentCapExceeded));
+        for _ in 0..10 {
+            m.spend(10, 0).unwrap();
+        }
+        // Period of 100 is used up.
+        assert_eq!(m.spend(1, 0), Err(RailError::PeriodBudgetExceeded));
+        // Next period: 100 more, then the lifetime cap of 250 bites.
+        for _ in 0..10 {
+            m.spend(10, 50).unwrap();
+        }
+        for _ in 0..5 {
+            m.spend(10, 100).unwrap();
+        }
+        assert_eq!(m.spent_total, 250);
+        assert_eq!(m.remaining_in_period(), 0);
+        assert_eq!(m.spend(1, 100), Err(RailError::LifetimeCapExceeded));
+        assert_eq!(m.spend(1, 10_000), Err(RailError::LifetimeCapExceeded));
+    }
+
+    #[test]
+    fn refund_restores_budget() {
+        let mut m = record();
+        m.spend(10, 3).unwrap();
+        m.refund(10, 3);
+        assert_eq!(m.spent_in_period, 0);
+        assert_eq!(m.spent_total, 0);
+        // A refund for a spend in an earlier period only restores the lifetime budget.
+        m.spend(10, 3).unwrap();
+        m.roll_period(60);
+        m.spend(5, 60).unwrap();
+        m.refund(10, 3);
+        assert_eq!(m.spent_in_period, 5);
+        assert_eq!(m.spent_total, 5);
     }
 }
