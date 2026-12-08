@@ -29,6 +29,7 @@ pub type Rail = Actor<UzozaRailClientProgram, GtestEnv>;
 
 pub struct Ctx {
     pub env: GtestEnv,
+    pub code_id: CodeId,
     pub program_id: ActorId,
     /// Program balance right after deploy, before any deposit.
     pub base_balance: u128,
@@ -52,9 +53,21 @@ impl Ctx {
         let base_balance = env.system().balance_of(program_id);
         Self {
             env,
+            code_id,
             program_id,
             base_balance,
         }
+    }
+
+    /// Deploys another program to act as a payee. Programs cannot run on
+    /// the zero gas the rail sends value with, so value sent to it bounces.
+    pub async fn deploy_program_payee(&self, salt: &[u8]) -> ActorId {
+        self.env
+            .deploy::<UzozaRailClientProgram>(self.code_id, salt.to_vec())
+            .new(VAULT_CAP)
+            .await
+            .expect("deploy payee program")
+            .id()
     }
 
     /// The rail as seen by `who`.

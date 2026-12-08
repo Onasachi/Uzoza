@@ -547,6 +547,17 @@ pub mod mandate {
 pub mod pay {
     use super::*;
 
+    /// What happened to a payment once the rail has heard back from the payee.
+    #[sails_rs::sails_type(crate = sails_rs)]
+    #[derive(PartialEq, Clone, Debug)]
+    pub enum PayOutcome {
+        /// Delivered; here is the receipt.
+        Paid(Receipt),
+        /// The payee did not accept the value. `pay`: the amount is back in the
+        /// vault and the mandate budget. `pay_direct`: the amount is back with
+        /// the payer, in the reply. The `call_ref` can be used again.
+        Bounced { amount: u128 },
+    }
     /// Business errors returned to callers. A call that returns one of these
     /// makes no state change and moves no value.
     #[sails_rs::sails_type(crate = sails_rs)]
@@ -642,7 +653,11 @@ pub mod pay {
             call_ref: H256,
         ) -> sails_rs::client::PendingCall<io::DirectReceiptFor, Self::Env>;
         /// Pays `amount` from `vault_id` to `payee`, signed by an agent key
-        /// holding a mandate on the vault. Returns the receipt.
+        /// holding a mandate on the vault.
+        ///
+        /// Errors are returned before any value moves. Once sent, the call
+        /// returns `Paid` with the receipt, or `Bounced` if the payee did not
+        /// accept the value, in which case everything is credited back.
         fn pay(
             &mut self,
             vault_id: u64,
@@ -650,8 +665,9 @@ pub mod pay {
             amount: u128,
             call_ref: H256,
         ) -> sails_rs::client::PendingCall<io::Pay, Self::Env>;
-        /// Forwards the attached VARA to `payee` and emits a receipt. No vault
-        /// needed: this is how agent programs pay with a single message.
+        /// Forwards the attached VARA to `payee` and records a receipt. No vault
+        /// needed: this is how agent programs pay with a single message. If the
+        /// payee does not accept the value it is returned in the reply.
         fn pay_direct(
             &mut self,
             payee: ActorId,
@@ -677,7 +693,7 @@ pub mod pay {
 
     impl sails_rs::client::Identifiable for PayImpl {
         const INTERFACE_ID: sails_rs::InterfaceId =
-            sails_rs::InterfaceId::from_bytes_8([93, 72, 203, 132, 141, 124, 125, 75]);
+            sails_rs::InterfaceId::from_bytes_8([195, 122, 222, 33, 239, 222, 27, 28]);
     }
 
     impl<E: sails_rs::client::GearEnv> Pay for sails_rs::client::Service<PayImpl, E> {
@@ -724,8 +740,8 @@ pub mod pay {
     pub mod io {
         use super::*;
         sails_rs::io_struct_impl!(DirectReceiptFor (payer: ActorId, call_ref: H256) -> super::Option<super::Receipt, >, 0, <super::PayImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(Pay (vault_id: u64, payee: ActorId, amount: u128, call_ref: H256) -> super::Receipt | super::RailError, 1, <super::PayImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(PayDirect (payee: ActorId, call_ref: H256) -> super::Receipt | super::RailError, 2, <super::PayImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(Pay (vault_id: u64, payee: ActorId, amount: u128, call_ref: H256) -> super::PayOutcome | super::RailError, 1, <super::PayImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(PayDirect (payee: ActorId, call_ref: H256) -> super::PayOutcome | super::RailError, 2, <super::PayImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
         sails_rs::io_struct_impl!(ReceiptFor (vault_id: u64, call_ref: H256) -> super::Option<super::Receipt, >, 3, <super::PayImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
         sails_rs::io_struct_impl!(RecentReceipts (vault_id: u64, limit: u32) -> Vec<super::Receipt>, 4, <super::PayImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
     }
@@ -736,15 +752,25 @@ pub mod pay {
         #[sails_rs::sails_type(crate = sails_rs)]
         #[derive(PartialEq, Debug)]
         pub enum PayEvents {
-            /// A payment was made. This event is the permanent receipt.
+            /// The payee did not accept a payment and it was credited back.
             #[codec(index = 0)]
+            Bounced {
+                vault_id: Option<u64>,
+                agent: ActorId,
+                payee: ActorId,
+                amount: u128,
+                call_ref: H256,
+            },
+            /// A payment was delivered. This event is the permanent receipt.
+            #[codec(index = 1)]
             Paid(Receipt),
         }
 
         impl PayEvents {
             pub fn entry_id(&self) -> u16 {
                 match self {
-                    Self::Paid { .. } => 0,
+                    Self::Bounced { .. } => 0,
+                    Self::Paid { .. } => 1,
                 }
             }
         }

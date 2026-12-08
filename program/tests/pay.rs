@@ -9,7 +9,7 @@ use uzoza_rail_client::{
     UzozaRailClient as _,
     admin::Admin as _,
     mandate::{Mandate as _, MandateTerms},
-    pay::{Pay as _, RailError, ReceiptKind, events::PayEvents},
+    pay::{Pay as _, PayOutcome, RailError, Receipt, ReceiptKind, events::PayEvents},
     vault::Vault as _,
 };
 
@@ -29,6 +29,13 @@ fn terms(ctx: &Ctx, payees: &[u64]) -> MandateTerms {
     }
 }
 
+fn paid(outcome: PayOutcome) -> Receipt {
+    match outcome {
+        PayOutcome::Paid(receipt) => receipt,
+        other => unreachable!("expected Paid, got {other:?}"),
+    }
+}
+
 /// A vault funded with `funds`, and a mandate for AGENT paying PAYEE only.
 async fn setup(funds: u128) -> (Ctx, u64) {
     let ctx = Ctx::new().await;
@@ -44,11 +51,12 @@ async fn agent_pays_whitelisted_payee_directly() {
     let mut events = pay.listen().await.unwrap();
     let payee_before = ctx.balance(PAYEE);
 
-    let receipt = pay
-        .pay(id, PAYEE.into(), 3 * VARA, call_ref(1))
-        .await
-        .unwrap()
-        .unwrap();
+    let receipt = paid(
+        pay.pay(id, PAYEE.into(), 3 * VARA, call_ref(1))
+            .await
+            .unwrap()
+            .unwrap(),
+    );
 
     // Rule 7: the payee holds the value as soon as the call completes.
     assert_eq!(ctx.balance(PAYEE) - payee_before, 3 * VARA);
@@ -62,9 +70,9 @@ async fn agent_pays_whitelisted_payee_directly() {
     assert_eq!(receipt.amount, 3 * VARA);
     assert_eq!(receipt.call_ref, call_ref(1));
 
-    let (from, PayEvents::Paid(evt)) = events.next().await.unwrap();
+    let (from, evt) = events.next().await.unwrap();
     assert_eq!(from, ctx.program_id);
-    assert_eq!(evt, receipt);
+    assert_eq!(evt, PayEvents::Paid(receipt.clone()));
 
     // A provider can confirm the payment with a query.
     assert_eq!(
@@ -429,11 +437,12 @@ async fn receipts_are_capped_per_vault_and_isolated() {
     ctx.grant(quiet, AGENT, t).await;
     let mut pay = ctx.as_(AGENT).pay();
 
-    let quiet_receipt = pay
-        .pay(quiet, PAYEE.into(), VARA, call_ref(1))
-        .await
-        .unwrap()
-        .unwrap();
+    let quiet_receipt = paid(
+        pay.pay(quiet, PAYEE.into(), VARA, call_ref(1))
+            .await
+            .unwrap()
+            .unwrap(),
+    );
     let max = ctx
         .as_(OWNER)
         .admin()
@@ -529,12 +538,13 @@ async fn pay_direct_forwards_value() {
     let ctx = Ctx::new().await;
     let mut pay = ctx.as_(STRANGER).pay();
     let before = ctx.balance(PAYEE);
-    let receipt = pay
-        .pay_direct(PAYEE.into(), call_ref(1))
-        .with_value(2 * VARA)
-        .await
-        .unwrap()
-        .unwrap();
+    let receipt = paid(
+        pay.pay_direct(PAYEE.into(), call_ref(1))
+            .with_value(2 * VARA)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
     assert_eq!(ctx.balance(PAYEE) - before, 2 * VARA);
     assert_eq!(ctx.program_balance(), 0);
     assert_eq!(receipt.kind, ReceiptKind::Direct);
@@ -622,6 +632,118 @@ async fn total_owed_equals_program_balance_after_payments() {
     assert_eq!(
         ctx.as_(ADMIN).admin().total_owed().await.unwrap(),
         94 * VARA
+    );
+    ctx.assert_solvent().await;
+}
+
+// --- Bounced payments: value that a payee does not accept is credited back ---
+
+#[tokio::test]
+async fn pay_to_a_program_bounces_and_is_credited_back() {
+    let ctx = Ctx::new().await;
+    let program_payee = ctx.deploy_program_payee(b"payee").await;
+    let id = ctx.vault_for(OWNER, 100 * VARA).await;
+    let mut t = terms(&ctx, &[PAYEE]);
+    t.payees.push(program_payee);
+    ctx.grant(id, AGENT, t).await;
+    let payee_before = ctx.env.system().balance_of(program_payee);
+
+    let mut pay = ctx.as_(AGENT).pay();
+    let mut events = pay.listen().await.unwrap();
+    let outcome = pay
+        .pay(id, program_payee, 4 * VARA, call_ref(1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome, PayOutcome::Bounced { amount: 4 * VARA });
+
+    // The payee got nothing; the vault and the mandate budget are whole again.
+    assert_eq!(ctx.env.system().balance_of(program_payee), payee_before);
+    let vault = ctx.as_(OWNER).vault().vault(id).await.unwrap().unwrap();
+    assert_eq!(vault.balance, 100 * VARA);
+    assert_eq!(vault.in_flight, 0);
+    let status = ctx
+        .as_(OWNER)
+        .mandate()
+        .mandate(id, AGENT.into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.remaining_in_period, PERIOD_CAP);
+    assert_eq!(status.remaining_lifetime, LIFETIME_CAP);
+    // No receipt, a Bounced event, and the call_ref is free to use again.
+    assert_eq!(pay.receipt_for(id, call_ref(1)).await.unwrap(), None);
+    let (_, evt) = events.next().await.unwrap();
+    assert_eq!(
+        evt,
+        PayEvents::Bounced {
+            vault_id: Some(id),
+            agent: AGENT.into(),
+            payee: program_payee,
+            amount: 4 * VARA,
+            call_ref: call_ref(1),
+        }
+    );
+    paid(
+        pay.pay(id, PAYEE.into(), 4 * VARA, call_ref(1))
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    assert_eq!(ctx.program_balance(), 96 * VARA);
+    ctx.assert_solvent().await;
+}
+
+#[tokio::test]
+async fn pay_direct_to_a_program_is_refunded_to_the_payer() {
+    let ctx = Ctx::new().await;
+    let program_payee = ctx.deploy_program_payee(b"payee").await;
+    let before = ctx.balance(STRANGER);
+    let outcome = ctx
+        .as_(STRANGER)
+        .pay()
+        .pay_direct(program_payee, call_ref(1))
+        .with_value(7 * VARA)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome, PayOutcome::Bounced { amount: 7 * VARA });
+    // Only gas was spent.
+    let spent = before - ctx.balance(STRANGER);
+    assert!(spent < VARA, "payer lost {spent}");
+    assert_eq!(ctx.program_balance(), 0);
+    // Nothing was recorded, so the call_ref can be used again.
+    assert_eq!(
+        ctx.as_(STRANGER)
+            .pay()
+            .direct_receipt_for(STRANGER.into(), call_ref(1))
+            .await
+            .unwrap(),
+        None
+    );
+    ctx.assert_solvent().await;
+}
+
+#[tokio::test]
+async fn vault_cannot_close_while_a_payment_is_in_flight() {
+    let (ctx, id) = setup(10 * VARA).await;
+    // Queue the payment without waiting, then close in the same block: the
+    // payment has left the vault but its delivery is not yet confirmed.
+    let mut pending = ctx
+        .as_(AGENT)
+        .pay()
+        .pay(id, PAYEE.into(), 2 * VARA, call_ref(1));
+    pending.send_one_way().unwrap();
+    let res = ctx.as_(OWNER).vault().close_vault(id).await.unwrap();
+    assert_eq!(res, Err(uzoza_rail_client::vault::RailError::VaultNotEmpty));
+    // Once delivery is confirmed the vault can close with what is left.
+    ctx.skip_blocks(2);
+    let info = ctx.as_(OWNER).vault().vault(id).await.unwrap().unwrap();
+    assert_eq!(info.in_flight, 0);
+    assert_eq!(info.balance, 8 * VARA);
+    assert_eq!(
+        ctx.as_(OWNER).vault().close_vault(id).await.unwrap(),
+        Ok(8 * VARA)
     );
     ctx.assert_solvent().await;
 }

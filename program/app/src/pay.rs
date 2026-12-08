@@ -3,6 +3,15 @@
 //!
 //! Every payment goes straight to the payee in the same call. The program
 //! never holds a pooled provider balance.
+//!
+//! A payment is debited first, then sent, then the rail waits for the
+//! delivery result. If the payee does not accept the value (a program
+//! cannot run on the zero gas the rail sends with), it comes back to the
+//! rail, and the rail credits it back: to the vault and the mandate budget
+//! for `pay`, to the payer in the reply for `pay_direct`. Nothing is ever
+//! stranded. After the wait no call returns an error, because an error at
+//! that point could not undo the first half of the call; the outcome says
+//! what happened instead.
 
 use crate::state::*;
 use sails_rs::{cell::RefCell, prelude::*};
@@ -14,8 +23,28 @@ pub const MAX_RECEIPTS_PER_QUERY: u32 = 100;
 #[sails_type]
 #[derive(Clone, Debug, PartialEq)]
 pub enum PayEvents {
-    /// A payment was made. This event is the permanent receipt.
+    /// A payment was delivered. This event is the permanent receipt.
     Paid(Receipt),
+    /// The payee did not accept a payment and it was credited back.
+    Bounced {
+        vault_id: Option<VaultId>,
+        agent: ActorId,
+        payee: ActorId,
+        amount: u128,
+        call_ref: H256,
+    },
+}
+
+/// What happened to a payment once the rail has heard back from the payee.
+#[sails_type]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PayOutcome {
+    /// Delivered; here is the receipt.
+    Paid(Receipt),
+    /// The payee did not accept the value. `pay`: the amount is back in the
+    /// vault and the mandate budget. `pay_direct`: the amount is back with
+    /// the payer, in the reply. The `call_ref` can be used again.
+    Bounced { amount: u128 },
 }
 
 pub struct PayService<'a> {
@@ -66,66 +95,102 @@ pub fn authorize_and_debit(
         return Err(RailError::InsufficientBalance);
     }
     vault.balance -= amount;
+    vault.in_flight += amount;
     // 7. call_ref has not been used before on this vault.
     if s.vault_ref_used(vault_id, call_ref) {
         return Err(RailError::DuplicateCallRef);
     }
+    s.pending_refs.insert((vault_id, call_ref));
     Ok(())
-}
-
-/// Sends `amount` to `to` with zero gas. For a user account Vara delivers the
-/// value at once and skips the mailbox.
-fn send_value(to: ActorId, amount: u128) -> RailResult<()> {
-    sails_rs::gstd::msg::send_bytes_with_gas(to, [], 0, amount)
-        .map(|_| ())
-        .map_err(|_| RailError::TransferFailed)
 }
 
 #[service(events = PayEvents)]
 impl PayService<'_> {
     /// Pays `amount` from `vault_id` to `payee`, signed by an agent key
-    /// holding a mandate on the vault. Returns the receipt.
+    /// holding a mandate on the vault.
+    ///
+    /// Errors are returned before any value moves. Once sent, the call
+    /// returns `Paid` with the receipt, or `Bounced` if the payee did not
+    /// accept the value, in which case everything is credited back.
     #[export(unwrap_result)]
-    pub fn pay(
+    pub async fn pay(
         &mut self,
         vault_id: VaultId,
         payee: ActorId,
         amount: u128,
         call_ref: H256,
-    ) -> Result<Receipt, RailError> {
+    ) -> Result<PayOutcome, RailError> {
         let agent = Syscall::message_source();
         let now = Syscall::block_height();
         ensure_no_value()?;
-        // 8. Debit state first, then send the value, then emit.
-        let receipt = {
+        // 8. Debit state first, then send the value...
+        authorize_and_debit(
+            &mut self.state.borrow_mut(),
+            agent,
+            vault_id,
+            payee,
+            amount,
+            call_ref,
+            now,
+        )?;
+        let returned = transfer(payee, amount).await;
+
+        // ...then settle. No error may be returned from here on.
+        let outcome = {
             let mut s = self.state.borrow_mut();
-            authorize_and_debit(&mut s, agent, vault_id, payee, amount, call_ref, now)?;
-            s.record_vault_receipt(
-                ReceiptKind::Pay,
-                vault_id,
-                None,
+            s.pending_refs.remove(&(vault_id, call_ref));
+            // A vault with value in flight cannot be closed.
+            let vault = s
+                .vaults
+                .get_mut(&vault_id)
+                .expect("vault with a payment in flight exists");
+            vault.in_flight -= amount;
+            if returned == 0 {
+                PayOutcome::Paid(s.record_vault_receipt(
+                    ReceiptKind::Pay,
+                    vault_id,
+                    None,
+                    agent,
+                    payee,
+                    amount,
+                    call_ref,
+                    now,
+                ))
+            } else {
+                vault.balance += returned;
+                if let Some(m) = s.mandates.get_mut(&(vault_id, agent)) {
+                    m.refund(returned, now);
+                }
+                PayOutcome::Bounced { amount: returned }
+            }
+        };
+        let event = match &outcome {
+            PayOutcome::Paid(receipt) => PayEvents::Paid(receipt.clone()),
+            PayOutcome::Bounced { amount } => PayEvents::Bounced {
+                vault_id: Some(vault_id),
                 agent,
                 payee,
-                amount,
+                amount: *amount,
                 call_ref,
-                now,
-            )
+            },
         };
-        // A failed send returns an error, which reverts the debit above.
-        send_value(payee, amount)?;
-        self.emit_event(PayEvents::Paid(receipt.clone()))
-            .expect("emit");
-        Ok(receipt)
+        self.emit_event(event).expect("emit");
+        Ok(outcome)
     }
 
-    /// Forwards the attached VARA to `payee` and emits a receipt. No vault
-    /// needed: this is how agent programs pay with a single message.
+    /// Forwards the attached VARA to `payee` and records a receipt. No vault
+    /// needed: this is how agent programs pay with a single message. If the
+    /// payee does not accept the value it is returned in the reply.
     #[export(unwrap_result)]
-    pub fn pay_direct(&mut self, payee: ActorId, call_ref: H256) -> Result<Receipt, RailError> {
+    pub async fn pay_direct(
+        &mut self,
+        payee: ActorId,
+        call_ref: H256,
+    ) -> Result<CommandReply<PayOutcome>, RailError> {
         let payer = Syscall::message_source();
         let amount = Syscall::message_value();
         let now = Syscall::block_height();
-        let receipt = {
+        {
             let mut s = self.state.borrow_mut();
             s.ensure_not_paused()?;
             if amount == 0 {
@@ -137,12 +202,38 @@ impl PayService<'_> {
             if s.direct_ref_used(payer, call_ref) {
                 return Err(RailError::DuplicateCallRef);
             }
-            s.record_direct_receipt(payer, payee, amount, call_ref, now)
-        };
-        send_value(payee, amount)?;
-        self.emit_event(PayEvents::Paid(receipt.clone()))
+            s.pending_direct.insert((payer, call_ref));
+        }
+        let returned = transfer(payee, amount).await;
+
+        // No error may be returned from here on.
+        let mut s = self.state.borrow_mut();
+        s.pending_direct.remove(&(payer, call_ref));
+        if returned == 0 {
+            let receipt = s.record_direct_receipt(payer, payee, amount, call_ref, now);
+            drop(s);
+            self.emit_event(PayEvents::Paid(receipt.clone()))
+                .expect("emit");
+            Ok(CommandReply::new(PayOutcome::Paid(receipt)))
+        } else {
+            drop(s);
+            self.emit_event(PayEvents::Bounced {
+                vault_id: None,
+                agent: payer,
+                payee,
+                amount: returned,
+                call_ref,
+            })
             .expect("emit");
-        Ok(receipt)
+            let reply = CommandReply::new(PayOutcome::Bounced { amount: returned });
+            // A refund below the existential deposit cannot be sent; it can
+            // only arise from a partial bounce, which Vara does not produce.
+            if ensure_transferable(returned).is_ok() {
+                Ok(reply.with_value(returned))
+            } else {
+                Ok(reply)
+            }
+        }
     }
 
     /// The retained receipt for `call_ref` on `vault_id`, if any.

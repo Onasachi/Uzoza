@@ -257,9 +257,17 @@ service Mandate@0x79900f959cdfabe1 {
     }
 }
 
-service Pay@0x5d48cb848d7c7d4b {
+service Pay@0xc37ade21efde1b1c {
     events {
-        /// A payment was made. This event is the permanent receipt.
+        /// The payee did not accept a payment and it was credited back.
+        Bounced {
+            vault_id: Option<u64>,
+            agent: ActorId,
+            payee: ActorId,
+            amount: u128,
+            call_ref: H256,
+        },
+        /// A payment was delivered. This event is the permanent receipt.
         Paid(Receipt),
     }
     functions {
@@ -267,11 +275,16 @@ service Pay@0x5d48cb848d7c7d4b {
         @query
         DirectReceiptFor(payer: ActorId, call_ref: H256) -> Option<Receipt>;
         /// Pays `amount` from `vault_id` to `payee`, signed by an agent key
-        /// holding a mandate on the vault. Returns the receipt.
-        Pay(vault_id: u64, payee: ActorId, amount: u128, call_ref: H256) -> Receipt throws RailError;
-        /// Forwards the attached VARA to `payee` and emits a receipt. No vault
-        /// needed: this is how agent programs pay with a single message.
-        PayDirect(payee: ActorId, call_ref: H256) -> Receipt throws RailError;
+        /// holding a mandate on the vault.
+        /// 
+        /// Errors are returned before any value moves. Once sent, the call
+        /// returns `Paid` with the receipt, or `Bounced` if the payee did not
+        /// accept the value, in which case everything is credited back.
+        Pay(vault_id: u64, payee: ActorId, amount: u128, call_ref: H256) -> PayOutcome throws RailError;
+        /// Forwards the attached VARA to `payee` and records a receipt. No vault
+        /// needed: this is how agent programs pay with a single message. If the
+        /// payee does not accept the value it is returned in the reply.
+        PayDirect(payee: ActorId, call_ref: H256) -> PayOutcome throws RailError;
         /// The retained receipt for `call_ref` on `vault_id`, if any.
         /// Lets a provider program confirm a payment with a query.
         @query
@@ -282,6 +295,17 @@ service Pay@0x5d48cb848d7c7d4b {
         RecentReceipts(vault_id: u64, limit: u32) -> [Receipt];
     }
     types {
+        /// What happened to a payment once the rail has heard back from the payee.
+        enum PayOutcome {
+            /// Delivered; here is the receipt.
+            Paid(Receipt),
+            /// The payee did not accept the value. `pay`: the amount is back in the
+            /// vault and the mandate budget. `pay_direct`: the amount is back with
+            /// the payer, in the reply. The `call_ref` can be used again.
+            Bounced {
+                amount: u128,
+            },
+        }
         /// Business errors returned to callers. A call that returns one of these
         /// makes no state change and moves no value.
         enum RailError {
@@ -470,7 +494,7 @@ program UzozaRailClient {
     services {
         Vault@0x4ab02794ddf04f5d,
         Mandate@0x79900f959cdfabe1,
-        Pay@0x5d48cb848d7c7d4b,
+        Pay@0xc37ade21efde1b1c,
         Admin@0x304f2cac31f13c06,
     }
 }

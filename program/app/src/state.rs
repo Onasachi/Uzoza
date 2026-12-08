@@ -186,6 +186,8 @@ pub struct RailState {
     /// `call_ref`s of payments that have left the program but are not yet
     /// confirmed. They count as used, so a payment cannot be sent twice.
     pub pending_refs: BTreeSet<(VaultId, H256)>,
+    /// `pay_direct` payments in flight, by payer and `call_ref`.
+    pub pending_direct: BTreeSet<(ActorId, H256)>,
     /// Recent `pay_direct` receipts, oldest first.
     pub direct_receipts: VecDeque<Receipt>,
     /// Index of `direct_receipts` by payer and `call_ref`.
@@ -210,6 +212,7 @@ impl RailState {
             next_receipt_id: 1,
             vault_receipts: BTreeMap::new(),
             pending_refs: BTreeSet::new(),
+            pending_direct: BTreeSet::new(),
             direct_receipts: VecDeque::new(),
             direct_index: BTreeMap::new(),
         }
@@ -279,7 +282,8 @@ impl RailState {
     }
 
     pub fn direct_ref_used(&self, payer: ActorId, call_ref: H256) -> bool {
-        self.direct_index.contains_key(&(payer, call_ref))
+        self.pending_direct.contains(&(payer, call_ref))
+            || self.direct_index.contains_key(&(payer, call_ref))
     }
 
     pub fn direct_receipt(&self, payer: ActorId, call_ref: H256) -> Option<&Receipt> {
@@ -392,6 +396,50 @@ impl RailState {
 /// not the rail itself (value sent to itself would be stranded).
 pub fn is_valid_counterparty(who: ActorId) -> bool {
     who != ActorId::zero() && who != Syscall::program_id()
+}
+
+/// Gas reserved, from the caller's gas, for the rail to handle the payee's
+/// reply. Without it the reply cannot wake the waiting payment, which then
+/// only resumes on timeout without knowing what happened.
+pub const REPLY_DEPOSIT: u64 = 5_000_000_000;
+
+/// Value that came back with the reply to a transfer, by the transfer's
+/// message id. Written by the reply hook, read once by the waiting payment.
+static mut RETURNED_VALUE: Option<BTreeMap<MessageId, u128>> = None;
+
+#[allow(static_mut_refs)]
+fn returned_value() -> &'static mut BTreeMap<MessageId, u128> {
+    // SAFETY: Gear programs are single-threaded; no reference outlives a call.
+    unsafe { RETURNED_VALUE.get_or_insert_with(BTreeMap::new) }
+}
+
+/// Sends `amount` to `to` with zero gas, waits for the reply, and returns
+/// how much of it came back to the rail.
+///
+/// For a user account Vara delivers the value at once and skips the mailbox,
+/// so nothing comes back. If the destination cannot take it (a program
+/// cannot run on zero gas) the value returns with the error reply. The rail
+/// credits back exactly the value that returned, never more: if the answer
+/// is unclear (no reply before the timeout), nothing is credited back, so
+/// the rail can never owe more than it holds.
+pub async fn transfer(to: ActorId, amount: u128) -> u128 {
+    use sails_rs::gstd::msg;
+    let Ok(reply) = msg::send_bytes_with_gas_for_reply(to, [], 0, amount, REPLY_DEPOSIT) else {
+        // Nothing left the rail.
+        return amount;
+    };
+    let message_id = reply.waiting_reply_to;
+    let reply = reply
+        .handle_reply(|| {
+            let replied_to = msg::reply_to().expect("called in reply context");
+            returned_value().insert(replied_to, msg::value());
+        })
+        .expect("reply deposit is non-zero");
+    let _ = reply.await;
+    returned_value()
+        .remove(&message_id)
+        .unwrap_or(0)
+        .min(amount)
 }
 
 /// A non-zero value transfer must be at least the existential deposit.

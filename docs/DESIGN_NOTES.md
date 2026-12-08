@@ -19,25 +19,61 @@ Consequence: per-call prices under 1 VARA can't be pushed one call at a time.
 Metered tabs (phase 2) are where sub-ED pricing belongs. A provider draws many small
 amounts, and value moves only once the accrued amount reaches ED, or when the tab closes.
 
-## Payees should be user accounts in v1
+## Bounced payments are credited back exactly
 
-`pay` sends value with zero gas, so Vara credits a user account at once and skips
-the mailbox (self-custody rule 7). If the payee is a program, a zero-gas message
-can't execute, and the value comes back to the rail in an error reply. v1 does
-not yet re-credit such refunds to the vault. Owners should whitelist user
-accounts only. Provider programs that charge through attached value need the
-`pay_and_call` flow listed under "Still to check" in the plan.
+`pay` and `pay_direct` send value with zero gas, so Vara credits a user account
+at once and skips the mailbox (self-custody rule 7). A program can't run on zero
+gas, so value sent to one comes back to the rail with an error reply.
+
+Each payment is therefore debited, sent, and then waits for the reply:
+
+- A reply hook runs in the rail's reply handler and records exactly how much
+  value came back with the reply.
+- The payment resumes and credits back exactly that amount: to the vault and the
+  mandate's budgets for `pay`, and to the payer in the reply for `pay_direct`.
+  It returns `PayOutcome::Bounced`, records no receipt, and the `call_ref`
+  becomes free again.
+- Delivered payments return `PayOutcome::Paid(receipt)`.
+- After the wait, no call returns an error. An error there could not undo the
+  half of the call that ran before the wait, so the outcome reports what
+  happened instead.
+- While a payment is in flight, its amount sits in `VaultInfo.in_flight`, and its
+  `call_ref` is reserved. The vault can't be closed until the payment settles.
+
+The rail needs gas to handle the reply, so each payment reserves
+`REPLY_DEPOSIT` (5,000,000,000 gas) from the caller's gas. Found in testing:
+with no reply deposit, the reply can't wake the waiting payment. It then resumes
+only on timeout, about 100 blocks later. An early version treated that timeout
+as a bounce and credited the vault back, while the payee had already been paid.
+The rail then owed more than it held. Now only value that actually came back is
+credited, so an unclear outcome can never make the rail insolvent
+(`pay_to_a_program_bounces_and_is_credited_back`,
+`vault_cannot_close_while_a_payment_is_in_flight`).
+
+Provider programs should charge through tabs, where `draw` pays out in the reply
+to the provider's own call. That works for programs as well as accounts.
 
 ## Receipts and replay window
 
 Receipts and their `call_ref`s stay in state for `RECEIPT_RETENTION_BLOCKS`
-(28,800 blocks, about a day at 3 s) and at most `MAX_RETAINED_RECEIPTS` (20,000).
-Replay protection covers that window. Quotes are valid for minutes, so a
-`call_ref` older than a day has no value to replay. The `Paid` event is the
-permanent record.
+(28,800 blocks, about a day at 3 s). Replay protection covers that window. Quotes
+are valid for minutes, so a `call_ref` older than a day has no value to replay.
+The `Paid` event is the permanent record.
+
+Each vault keeps its own ring of its 128 most recent receipts, so traffic on one
+vault can never push out another vault's receipts or replay records. A vault
+that makes more than 128 payments in a day only shortens its own replay window.
+`pay_direct` receipts sit in a separate ring of 4,096.
 
 Scope: vault payments are unique per vault. `pay_direct` payments are unique per
 payer.
+
+## Bounded state
+
+No caller can grow program memory without limit. Each owner can hold at most 16
+vaults, and opening one takes a deposit. Each vault can have at most 16 agents,
+and each mandate at most 32 payees. Receipts are kept in the bounded rings
+above. `close_vault` removes a vault together with its mandates and receipts.
 
 ## Beta deposit cap
 
