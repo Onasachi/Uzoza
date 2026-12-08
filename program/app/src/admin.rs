@@ -3,6 +3,11 @@
 //! The admin can stop new deposits and new payments. It cannot withdraw,
 //! change a mandate or payee, block a withdrawal, or touch any balance.
 //!
+//! The role is set to the deployer at deploy, can be handed over in two
+//! steps (`propose_admin`, then `accept_admin` by the new admin, so it can
+//! move to a multisig and never to a mistyped address), and can be
+//! renounced for good. Whoever holds it gets the same pause-only power.
+//!
 //! Pause scope. While paused, these are refused: `create_vault`, `deposit`,
 //! `pay`, `pay_direct`, `open_tab` and `draw`. These always work:
 //! `withdraw`, `close_vault`, `grant`, `revoke`, `close_tab`,
@@ -15,9 +20,25 @@ use sails_rs::{cell::RefCell, prelude::*};
 #[sails_type]
 #[derive(Clone, Debug, PartialEq)]
 pub enum AdminEvents {
-    Paused { by: ActorId },
-    Unpaused { by: ActorId },
-    Renounced { by: ActorId },
+    Paused {
+        by: ActorId,
+    },
+    Unpaused {
+        by: ActorId,
+    },
+    Renounced {
+        by: ActorId,
+    },
+    /// The admin proposed handing the role to `proposed`.
+    AdminProposed {
+        by: ActorId,
+        proposed: ActorId,
+    },
+    /// `to` accepted the role from `from`.
+    AdminTransferred {
+        from: ActorId,
+        to: ActorId,
+    },
 }
 
 /// Read-only snapshot of program-wide settings and limits.
@@ -25,6 +46,8 @@ pub enum AdminEvents {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RailConfig {
     pub admin: Option<ActorId>,
+    /// Proposed new admin waiting to accept, if any.
+    pub pending_admin: Option<ActorId>,
     pub paused: bool,
     pub vault_cap: u128,
     pub max_payees: u32,
@@ -81,9 +104,44 @@ impl AdminService<'_> {
         {
             let mut s = self.state.borrow_mut();
             s.admin = None;
+            s.pending_admin = None;
             s.paused = false;
         }
         self.emit_event(AdminEvents::Renounced { by })
+            .expect("emit");
+        Ok(())
+    }
+
+    /// Proposes `proposed` as the next admin. Takes effect only when
+    /// `proposed` calls `accept_admin`. A new proposal replaces the last.
+    #[export(unwrap_result)]
+    pub fn propose_admin(&mut self, proposed: ActorId) -> Result<(), RailError> {
+        let by = self.ensure_admin()?;
+        if !is_valid_counterparty(proposed) || proposed == by {
+            return Err(RailError::InvalidAdmin);
+        }
+        self.state.borrow_mut().pending_admin = Some(proposed);
+        self.emit_event(AdminEvents::AdminProposed { by, proposed })
+            .expect("emit");
+        Ok(())
+    }
+
+    /// Accepts the admin role. Only the proposed admin can call it.
+    #[export(unwrap_result)]
+    pub fn accept_admin(&mut self) -> Result<(), RailError> {
+        ensure_no_value()?;
+        let caller = Syscall::message_source();
+        let from = {
+            let mut s = self.state.borrow_mut();
+            if s.pending_admin != Some(caller) {
+                return Err(RailError::NotPendingAdmin);
+            }
+            let from = s.admin.ok_or(RailError::NotAdmin)?;
+            s.admin = Some(caller);
+            s.pending_admin = None;
+            from
+        };
+        self.emit_event(AdminEvents::AdminTransferred { from, to: caller })
             .expect("emit");
         Ok(())
     }
@@ -93,6 +151,7 @@ impl AdminService<'_> {
         let s = self.state.borrow();
         RailConfig {
             admin: s.admin,
+            pending_admin: s.pending_admin,
             paused: s.paused,
             vault_cap: s.vault_cap,
             max_payees: MAX_PAYEES as u32,

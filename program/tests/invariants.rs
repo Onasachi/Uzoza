@@ -447,6 +447,16 @@ async fn step(w: &mut World, rng: &mut Rng, n: usize) {
 
 async fn check_invariants(w: &World, n: usize) {
     let q = w.ctx.as_(STRANGER);
+    // 3. The provider index holds open tabs only.
+    let mut open_tabs = 0;
+    for v in w.vaults.keys() {
+        open_tabs += q.tab().tabs_of(*v).query().unwrap().len();
+    }
+    let indexed: usize = PROVIDERS
+        .iter()
+        .map(|p| q.tab().tabs_of_provider((*p).into()).query().unwrap().len())
+        .sum();
+    assert_eq!(indexed, open_tabs, "step {n}: provider index out of sync");
     // 1. Solvency.
     let owed = q.admin().total_owed().query().unwrap();
     assert_eq!(
@@ -473,6 +483,14 @@ async fn check_invariants(w: &World, n: usize) {
                 "step {n}: tab {id}"
             );
             assert!(t.drawn - t.paid < ED, "step {n}: tab {id} unpaid >= ED");
+        }
+        // 3. Each open tab is listed under its provider.
+        for (id, t) in &tabs {
+            let listed = q.tab().tabs_of_provider(t.provider).query().unwrap();
+            assert!(
+                listed.iter().any(|(lid, _)| lid == id),
+                "step {n}: tab {id} missing from its provider's index"
+            );
         }
         // 4. Mandates stay within their caps.
         for agent in q.mandate().agents_of(*v).query().unwrap() {

@@ -432,3 +432,92 @@ async fn vault_ids_are_never_reused() {
     let b = ctx.vault_for(OWNER, VARA).await;
     assert_ne!(a, b);
 }
+
+#[tokio::test]
+async fn admin_role_is_handed_over_in_two_steps() {
+    let ctx = Ctx::new().await;
+    let mut admin = ctx.as_(ADMIN).admin();
+    admin.propose_admin(OWNER_2.into()).await.unwrap().unwrap();
+    let cfg = admin.config().await.unwrap();
+    assert_eq!(cfg.admin, Some(ADMIN.into()));
+    assert_eq!(cfg.pending_admin, Some(OWNER_2.into()));
+
+    // Only the proposed account can accept, and until it does the old admin
+    // keeps the role.
+    assert_eq!(
+        ctx.as_(STRANGER).admin().accept_admin().await.unwrap(),
+        Err(AdminError::NotPendingAdmin)
+    );
+    admin.pause().await.unwrap().unwrap();
+    ctx.as_(OWNER_2)
+        .admin()
+        .accept_admin()
+        .await
+        .unwrap()
+        .unwrap();
+
+    let cfg = admin.config().await.unwrap();
+    assert_eq!(cfg.admin, Some(OWNER_2.into()));
+    assert_eq!(cfg.pending_admin, None);
+    // The old admin has lost the role; the new one has it.
+    assert_eq!(admin.unpause().await.unwrap(), Err(AdminError::NotAdmin));
+    ctx.as_(OWNER_2).admin().unpause().await.unwrap().unwrap();
+    // A second accept does nothing.
+    assert_eq!(
+        ctx.as_(OWNER_2).admin().accept_admin().await.unwrap(),
+        Err(AdminError::NotPendingAdmin)
+    );
+}
+
+#[tokio::test]
+async fn admin_handover_rejects_bad_proposals() {
+    let ctx = Ctx::new().await;
+    let mut admin = ctx.as_(ADMIN).admin();
+    for bad in [
+        sails_rs::prelude::ActorId::zero(),
+        ctx.program_id,
+        ADMIN.into(),
+    ] {
+        assert_eq!(
+            admin.propose_admin(bad).await.unwrap(),
+            Err(AdminError::InvalidAdmin)
+        );
+    }
+    assert_eq!(
+        ctx.as_(STRANGER)
+            .admin()
+            .propose_admin(STRANGER.into())
+            .await
+            .unwrap(),
+        Err(AdminError::NotAdmin)
+    );
+    assert_eq!(
+        admin
+            .propose_admin(OWNER_2.into())
+            .with_value(VARA)
+            .await
+            .unwrap(),
+        Err(AdminError::UnexpectedValue)
+    );
+    // A new proposal replaces the last one.
+    admin.propose_admin(OWNER.into()).await.unwrap().unwrap();
+    admin.propose_admin(OWNER_2.into()).await.unwrap().unwrap();
+    assert_eq!(
+        ctx.as_(OWNER).admin().accept_admin().await.unwrap(),
+        Err(AdminError::NotPendingAdmin)
+    );
+}
+
+#[tokio::test]
+async fn renounce_cancels_a_pending_handover() {
+    let ctx = Ctx::new().await;
+    let mut admin = ctx.as_(ADMIN).admin();
+    admin.propose_admin(OWNER_2.into()).await.unwrap().unwrap();
+    admin.renounce().await.unwrap().unwrap();
+    assert_eq!(admin.config().await.unwrap().pending_admin, None);
+    assert_eq!(
+        ctx.as_(OWNER_2).admin().accept_admin().await.unwrap(),
+        Err(AdminError::NotPendingAdmin)
+    );
+    assert_eq!(admin.config().await.unwrap().admin, None);
+}

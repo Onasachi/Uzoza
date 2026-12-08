@@ -281,12 +281,22 @@ fn rule_3_exported_surface_is_exactly_the_reviewed_one() {
                 "OpenTab",
                 "Tab",
                 "TabsOf",
+                "TabsOfProvider",
             ][..],
         ),
-        // The admin can pause and renounce. Nothing else.
+        // The admin can pause, hand the role over in two steps, and
+        // renounce. Nothing else.
         (
             "Admin",
-            &["Config", "Pause", "Renounce", "TotalOwed", "Unpause"][..],
+            &[
+                "AcceptAdmin",
+                "Config",
+                "Pause",
+                "ProposeAdmin",
+                "Renounce",
+                "TotalOwed",
+                "Unpause",
+            ][..],
         ),
     ]
     .into_iter()
@@ -567,5 +577,42 @@ async fn a_stranger_can_extract_nothing() {
     let vault = s().vault().vault(id).await.unwrap().unwrap();
     assert_eq!(vault.owner, OWNER.into());
     assert_eq!(vault.balance + vault.reserved, held);
+    ctx.assert_solvent().await;
+}
+
+/// Handing the admin role over changes who can pause, nothing else: the new
+/// admin is just as powerless over funds.
+#[tokio::test]
+async fn rule_2_admin_handover_keeps_the_role_pause_only() {
+    let (ctx, id, tab_id) = populated().await;
+    ctx.as_(ADMIN)
+        .admin()
+        .propose_admin(STRANGER.into())
+        .await
+        .unwrap()
+        .unwrap();
+    ctx.as_(STRANGER)
+        .admin()
+        .accept_admin()
+        .await
+        .unwrap()
+        .unwrap();
+    let new_admin = || ctx.as_(STRANGER);
+    new_admin().admin().pause().await.unwrap().unwrap();
+    assert_eq!(
+        new_admin().vault().withdraw(id, VARA).await.unwrap(),
+        Err(VaultError::NotVaultOwner)
+    );
+    assert_eq!(
+        new_admin().tab().close_tab(tab_id).await.unwrap(),
+        Err(TabError::TabCloseNotAllowed)
+    );
+    // Exits still work while the new admin has the rail paused.
+    ctx.as_(OWNER)
+        .vault()
+        .withdraw(id, VARA)
+        .await
+        .unwrap()
+        .unwrap();
     ctx.assert_solvent().await;
 }

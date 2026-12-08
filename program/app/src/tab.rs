@@ -187,6 +187,10 @@ impl TabService<'_> {
             };
             s.tabs.insert(tab_id, tab);
             s.tabs_by_vault.entry(vault_id).or_default().insert(tab_id);
+            s.tabs_by_provider
+                .entry(provider)
+                .or_default()
+                .insert(tab_id);
             tab_id
         };
         // An expired tab closes itself through a delayed message.
@@ -339,6 +343,18 @@ impl TabService<'_> {
         let s = self.state.borrow();
         s.tabs_by_vault
             .get(&vault_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| s.tabs.get(id).map(|t| (*id, t.clone())))
+            .collect()
+    }
+
+    /// Every open tab `provider` can draw from, across all vaults.
+    #[export]
+    pub fn tabs_of_provider(&self, provider: ActorId) -> Vec<(TabId, TabInfo)> {
+        let s = self.state.borrow();
+        s.tabs_by_provider
+            .get(&provider)
             .into_iter()
             .flatten()
             .filter_map(|id| s.tabs.get(id).map(|t| (*id, t.clone())))

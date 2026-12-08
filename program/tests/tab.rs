@@ -746,3 +746,48 @@ async fn opener_without_gas_for_auto_close_still_gets_a_tab() {
     assert_eq!(vault.balance, 100 * VARA);
     ctx.assert_solvent().await;
 }
+
+#[tokio::test]
+async fn providers_can_list_their_tabs_across_vaults() {
+    let ctx = Ctx::new().await;
+    let a = ctx.vault_for(OWNER, 50 * VARA).await;
+    let b = ctx.vault_for(OWNER_2, 50 * VARA).await;
+    let open = |who: u64, vault: u64, provider: u64| {
+        let ctx = &ctx;
+        async move {
+            ctx.as_(who)
+                .tab()
+                .open_tab(vault, provider.into(), VARA, VARA, ctx.block() + 100)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    let t1 = open(OWNER, a, PROVIDER).await;
+    let t2 = open(OWNER_2, b, PROVIDER).await;
+    let t3 = open(OWNER, a, PROVIDER_2).await;
+    let q = ctx.as_(STRANGER).tab();
+    let ids = |v: Vec<(u64, uzoza_rail_client::tab::TabInfo)>| {
+        v.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ids(q.tabs_of_provider(PROVIDER.into()).await.unwrap()),
+        vec![t1, t2]
+    );
+    assert_eq!(
+        ids(q.tabs_of_provider(PROVIDER_2.into()).await.unwrap()),
+        vec![t3]
+    );
+    assert!(
+        q.tabs_of_provider(STRANGER.into())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Closed tabs drop out of the index.
+    ctx.as_(OWNER).tab().close_tab(t1).await.unwrap().unwrap();
+    assert_eq!(
+        ids(q.tabs_of_provider(PROVIDER.into()).await.unwrap()),
+        vec![t2]
+    );
+}

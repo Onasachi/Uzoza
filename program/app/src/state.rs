@@ -110,6 +110,11 @@ pub enum RailError {
     TabCloseNotAllowed,
     /// There are no credits to claim.
     NoCredits,
+    /// The caller is not the proposed admin.
+    NotPendingAdmin,
+    /// The proposed admin is the zero address, the rail itself, or the
+    /// current admin.
+    InvalidAdmin,
 }
 
 pub type RailResult<T> = Result<T, RailError>;
@@ -254,6 +259,8 @@ pub struct TabSettlement {
 /// The whole program state.
 pub struct RailState {
     pub admin: Option<ActorId>,
+    /// Proposed next admin, waiting to accept.
+    pub pending_admin: Option<ActorId>,
     pub paused: bool,
     /// Beta per-vault deposit cap. Set once at deploy; there is no setter.
     pub vault_cap: u128,
@@ -276,6 +283,8 @@ pub struct RailState {
     pub next_tab_id: TabId,
     pub tabs: BTreeMap<TabId, TabInfo>,
     pub tabs_by_vault: BTreeMap<VaultId, BTreeSet<TabId>>,
+    /// Open tabs per provider, so a provider can find the tabs opened for it.
+    pub tabs_by_provider: BTreeMap<ActorId, BTreeSet<TabId>>,
     /// Amounts drawn from closed tabs that were too small to pay out at the
     /// time. Each provider claims its own; nobody else can move them.
     pub credits: BTreeMap<ActorId, u128>,
@@ -290,6 +299,7 @@ impl RailState {
     pub fn new(admin: ActorId, vault_cap: u128) -> Self {
         Self {
             admin: Some(admin),
+            pending_admin: None,
             paused: false,
             vault_cap,
             next_vault_id: 1,
@@ -305,6 +315,7 @@ impl RailState {
             next_tab_id: 1,
             tabs: BTreeMap::new(),
             tabs_by_vault: BTreeMap::new(),
+            tabs_by_provider: BTreeMap::new(),
             credits: BTreeMap::new(),
         }
     }
@@ -377,6 +388,12 @@ impl RailState {
             set.remove(&tab_id);
             if set.is_empty() {
                 self.tabs_by_vault.remove(&tab.vault_id);
+            }
+        }
+        if let Some(set) = self.tabs_by_provider.get_mut(&tab.provider) {
+            set.remove(&tab_id);
+            if set.is_empty() {
+                self.tabs_by_provider.remove(&tab.provider);
             }
         }
         let undrawn = tab.undrawn();

@@ -1,7 +1,7 @@
 
 !@sails: 2.0.0
 
-service Vault@0xefc02b36eb54e18c {
+service Vault@0xc62134f2d2e318a0 {
     events {
         Closed {
             vault_id: u64,
@@ -131,6 +131,11 @@ service Vault@0xefc02b36eb54e18c {
             TabCloseNotAllowed,
             /// There are no credits to claim.
             NoCredits,
+            /// The caller is not the proposed admin.
+            NotPendingAdmin,
+            /// The proposed admin is the zero address, the rail itself, or the
+            /// current admin.
+            InvalidAdmin,
         }
         /// One owner's pot of VARA.
         struct VaultInfo {
@@ -146,7 +151,7 @@ service Vault@0xefc02b36eb54e18c {
     }
 }
 
-service Mandate@0xe5c460eaf5ceace0 {
+service Mandate@0x365b1b5c285f8927 {
     events {
         Granted {
             vault_id: u64,
@@ -299,6 +304,11 @@ service Mandate@0xe5c460eaf5ceace0 {
             TabCloseNotAllowed,
             /// There are no credits to claim.
             NoCredits,
+            /// The caller is not the proposed admin.
+            NotPendingAdmin,
+            /// The proposed admin is the zero address, the rail itself, or the
+            /// current admin.
+            InvalidAdmin,
         }
         /// How a closed tab's funds were split.
         struct TabSettlement {
@@ -318,7 +328,7 @@ service Mandate@0xe5c460eaf5ceace0 {
     }
 }
 
-service Pay@0xbda34cb53e7095b6 {
+service Pay@0x8b565e47f460c1c2 {
     events {
         /// The payee did not accept a payment and it was credited back.
         Bounced {
@@ -443,6 +453,11 @@ service Pay@0xbda34cb53e7095b6 {
             TabCloseNotAllowed,
             /// There are no credits to claim.
             NoCredits,
+            /// The caller is not the proposed admin.
+            NotPendingAdmin,
+            /// The proposed admin is the zero address, the rail itself, or the
+            /// current admin.
+            InvalidAdmin,
         }
         /// The record of one payment. Mirrored by the `Paid` / `Drawn` events.
         struct Receipt {
@@ -470,7 +485,7 @@ service Pay@0xbda34cb53e7095b6 {
     }
 }
 
-service Tab@0xc89b7f4e402e5ddc {
+service Tab@0xbdfea8d24df26644 {
     events {
         Closed(TabSettlement),
         CreditsClaimed {
@@ -530,6 +545,9 @@ service Tab@0xc89b7f4e402e5ddc {
         /// Every open tab on `vault_id`.
         @query
         TabsOf(vault_id: u64) -> [(u64, TabInfo)];
+        /// Every open tab `provider` can draw from, across all vaults.
+        @query
+        TabsOfProvider(provider: ActorId) -> [(u64, TabInfo)];
     }
     types {
         /// The result of one draw.
@@ -618,6 +636,11 @@ service Tab@0xc89b7f4e402e5ddc {
             TabCloseNotAllowed,
             /// There are no credits to claim.
             NoCredits,
+            /// The caller is not the proposed admin.
+            NotPendingAdmin,
+            /// The proposed admin is the zero address, the rail itself, or the
+            /// current admin.
+            InvalidAdmin,
         }
         /// The record of one payment. Mirrored by the `Paid` / `Drawn` events.
         struct Receipt {
@@ -683,8 +706,18 @@ service Tab@0xc89b7f4e402e5ddc {
     }
 }
 
-service Admin@0x10013bdd06251eae {
+service Admin@0xc0936b77ae120f49 {
     events {
+        /// The admin proposed handing the role to `proposed`.
+        AdminProposed {
+            by: ActorId,
+            proposed: ActorId,
+        },
+        /// `to` accepted the role from `from`.
+        AdminTransferred {
+            from: ActorId,
+            to: ActorId,
+        },
         Paused {
             by: ActorId,
         },
@@ -696,10 +729,15 @@ service Admin@0x10013bdd06251eae {
         },
     }
     functions {
+        /// Accepts the admin role. Only the proposed admin can call it.
+        AcceptAdmin() throws RailError;
         @query
         Config() -> RailConfig;
         /// Stops new deposits and payments. Withdrawals stay open.
         Pause() throws RailError;
+        /// Proposes `proposed` as the next admin. Takes effect only when
+        /// `proposed` calls `accept_admin`. A new proposal replaces the last.
+        ProposeAdmin(proposed: ActorId) throws RailError;
         /// Removes the admin role for good. The program is left unpaused so
         /// that renouncing can never freeze payments.
         Renounce() throws RailError;
@@ -713,6 +751,8 @@ service Admin@0x10013bdd06251eae {
         /// Read-only snapshot of program-wide settings and limits.
         struct RailConfig {
             admin: Option<ActorId>,
+            /// Proposed new admin waiting to accept, if any.
+            pending_admin: Option<ActorId>,
             paused: bool,
             vault_cap: u128,
             max_payees: u32,
@@ -798,6 +838,11 @@ service Admin@0x10013bdd06251eae {
             TabCloseNotAllowed,
             /// There are no credits to claim.
             NoCredits,
+            /// The caller is not the proposed admin.
+            NotPendingAdmin,
+            /// The proposed admin is the zero address, the rail itself, or the
+            /// current admin.
+            InvalidAdmin,
         }
     }
 }
@@ -809,10 +854,10 @@ program UzozaRailClient {
         New(vault_cap: u128);
     }
     services {
-        Vault@0xefc02b36eb54e18c,
-        Mandate@0xe5c460eaf5ceace0,
-        Pay@0xbda34cb53e7095b6,
-        Tab@0xc89b7f4e402e5ddc,
-        Admin@0x10013bdd06251eae,
+        Vault@0xc62134f2d2e318a0,
+        Mandate@0x365b1b5c285f8927,
+        Pay@0x8b565e47f460c1c2,
+        Tab@0xbdfea8d24df26644,
+        Admin@0xc0936b77ae120f49,
     }
 }

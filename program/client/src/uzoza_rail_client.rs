@@ -152,6 +152,11 @@ pub mod vault {
         TabCloseNotAllowed,
         /// There are no credits to claim.
         NoCredits,
+        /// The caller is not the proposed admin.
+        NotPendingAdmin,
+        /// The proposed admin is the zero address, the rail itself, or the
+        /// current admin.
+        InvalidAdmin,
     }
     /// One owner's pot of VARA.
     #[sails_rs::sails_type(crate = sails_rs)]
@@ -211,7 +216,7 @@ pub mod vault {
 
     impl sails_rs::client::Identifiable for VaultImpl {
         const INTERFACE_ID: sails_rs::InterfaceId =
-            sails_rs::InterfaceId::from_bytes_8([239, 192, 43, 54, 235, 84, 225, 140]);
+            sails_rs::InterfaceId::from_bytes_8([198, 33, 52, 242, 210, 227, 24, 160]);
     }
 
     impl<E: sails_rs::client::GearEnv> Vault for sails_rs::client::Service<VaultImpl, E> {
@@ -454,6 +459,11 @@ pub mod mandate {
         TabCloseNotAllowed,
         /// There are no credits to claim.
         NoCredits,
+        /// The caller is not the proposed admin.
+        NotPendingAdmin,
+        /// The proposed admin is the zero address, the rail itself, or the
+        /// current admin.
+        InvalidAdmin,
     }
     /// How a closed tab's funds were split.
     #[sails_rs::sails_type(crate = sails_rs)]
@@ -515,7 +525,7 @@ pub mod mandate {
 
     impl sails_rs::client::Identifiable for MandateImpl {
         const INTERFACE_ID: sails_rs::InterfaceId =
-            sails_rs::InterfaceId::from_bytes_8([229, 196, 96, 234, 245, 206, 172, 224]);
+            sails_rs::InterfaceId::from_bytes_8([54, 91, 27, 92, 40, 95, 137, 39]);
     }
 
     impl<E: sails_rs::client::GearEnv> Mandate for sails_rs::client::Service<MandateImpl, E> {
@@ -707,6 +717,11 @@ pub mod pay {
         TabCloseNotAllowed,
         /// There are no credits to claim.
         NoCredits,
+        /// The caller is not the proposed admin.
+        NotPendingAdmin,
+        /// The proposed admin is the zero address, the rail itself, or the
+        /// current admin.
+        InvalidAdmin,
     }
     /// The record of one payment. Mirrored by the `Paid` / `Drawn` events.
     #[sails_rs::sails_type(crate = sails_rs)]
@@ -785,7 +800,7 @@ pub mod pay {
 
     impl sails_rs::client::Identifiable for PayImpl {
         const INTERFACE_ID: sails_rs::InterfaceId =
-            sails_rs::InterfaceId::from_bytes_8([189, 163, 76, 181, 62, 112, 149, 182]);
+            sails_rs::InterfaceId::from_bytes_8([139, 86, 94, 71, 244, 96, 193, 194]);
     }
 
     impl<E: sails_rs::client::GearEnv> Pay for sails_rs::client::Service<PayImpl, E> {
@@ -980,6 +995,11 @@ pub mod tab {
         TabCloseNotAllowed,
         /// There are no credits to claim.
         NoCredits,
+        /// The caller is not the proposed admin.
+        NotPendingAdmin,
+        /// The proposed admin is the zero address, the rail itself, or the
+        /// current admin.
+        InvalidAdmin,
     }
     /// The record of one payment. Mirrored by the `Paid` / `Drawn` events.
     #[sails_rs::sails_type(crate = sails_rs)]
@@ -1109,13 +1129,18 @@ pub mod tab {
         fn tab(&self, tab_id: u64) -> sails_rs::client::PendingCall<io::Tab, Self::Env>;
         /// Every open tab on `vault_id`.
         fn tabs_of(&self, vault_id: u64) -> sails_rs::client::PendingCall<io::TabsOf, Self::Env>;
+        /// Every open tab `provider` can draw from, across all vaults.
+        fn tabs_of_provider(
+            &self,
+            provider: ActorId,
+        ) -> sails_rs::client::PendingCall<io::TabsOfProvider, Self::Env>;
     }
 
     pub struct TabImpl;
 
     impl sails_rs::client::Identifiable for TabImpl {
         const INTERFACE_ID: sails_rs::InterfaceId =
-            sails_rs::InterfaceId::from_bytes_8([200, 155, 127, 78, 64, 46, 93, 220]);
+            sails_rs::InterfaceId::from_bytes_8([189, 254, 168, 210, 77, 242, 102, 68]);
     }
 
     impl<E: sails_rs::client::GearEnv> Tab for sails_rs::client::Service<TabImpl, E> {
@@ -1159,6 +1184,12 @@ pub mod tab {
         fn tabs_of(&self, vault_id: u64) -> sails_rs::client::PendingCall<io::TabsOf, Self::Env> {
             self.pending_call((vault_id,))
         }
+        fn tabs_of_provider(
+            &self,
+            provider: ActorId,
+        ) -> sails_rs::client::PendingCall<io::TabsOfProvider, Self::Env> {
+            self.pending_call((provider,))
+        }
     }
 
     pub mod io {
@@ -1170,6 +1201,7 @@ pub mod tab {
         sails_rs::io_struct_impl!(OpenTab (vault_id: u64, provider: ActorId, limit: u128, per_draw_cap: u128, expires_at: u32) -> u64 | super::RailError, 4, <super::TabImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
         sails_rs::io_struct_impl!(Tab (tab_id: u64) -> super::Option<super::TabInfo, >, 5, <super::TabImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
         sails_rs::io_struct_impl!(TabsOf (vault_id: u64) -> Vec<(u64, super::TabInfo, )>, 6, <super::TabImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(TabsOfProvider (provider: ActorId) -> Vec<(u64, super::TabInfo, )>, 7, <super::TabImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1229,6 +1261,8 @@ pub mod admin {
     #[derive(PartialEq, Clone, Debug)]
     pub struct RailConfig {
         pub admin: Option<ActorId>,
+        /// Proposed new admin waiting to accept, if any.
+        pub pending_admin: Option<ActorId>,
         pub paused: bool,
         pub vault_cap: u128,
         pub max_payees: u32,
@@ -1316,13 +1350,26 @@ pub mod admin {
         TabCloseNotAllowed,
         /// There are no credits to claim.
         NoCredits,
+        /// The caller is not the proposed admin.
+        NotPendingAdmin,
+        /// The proposed admin is the zero address, the rail itself, or the
+        /// current admin.
+        InvalidAdmin,
     }
 
     pub trait Admin {
         type Env: sails_rs::client::GearEnv;
+        /// Accepts the admin role. Only the proposed admin can call it.
+        fn accept_admin(&mut self) -> sails_rs::client::PendingCall<io::AcceptAdmin, Self::Env>;
         fn config(&self) -> sails_rs::client::PendingCall<io::Config, Self::Env>;
         /// Stops new deposits and payments. Withdrawals stay open.
         fn pause(&mut self) -> sails_rs::client::PendingCall<io::Pause, Self::Env>;
+        /// Proposes `proposed` as the next admin. Takes effect only when
+        /// `proposed` calls `accept_admin`. A new proposal replaces the last.
+        fn propose_admin(
+            &mut self,
+            proposed: ActorId,
+        ) -> sails_rs::client::PendingCall<io::ProposeAdmin, Self::Env>;
         /// Removes the admin role for good. The program is left unpaused so
         /// that renouncing can never freeze payments.
         fn renounce(&mut self) -> sails_rs::client::PendingCall<io::Renounce, Self::Env>;
@@ -1336,16 +1383,25 @@ pub mod admin {
 
     impl sails_rs::client::Identifiable for AdminImpl {
         const INTERFACE_ID: sails_rs::InterfaceId =
-            sails_rs::InterfaceId::from_bytes_8([16, 1, 59, 221, 6, 37, 30, 174]);
+            sails_rs::InterfaceId::from_bytes_8([192, 147, 107, 119, 174, 18, 15, 73]);
     }
 
     impl<E: sails_rs::client::GearEnv> Admin for sails_rs::client::Service<AdminImpl, E> {
         type Env = E;
+        fn accept_admin(&mut self) -> sails_rs::client::PendingCall<io::AcceptAdmin, Self::Env> {
+            self.pending_call(())
+        }
         fn config(&self) -> sails_rs::client::PendingCall<io::Config, Self::Env> {
             self.pending_call(())
         }
         fn pause(&mut self) -> sails_rs::client::PendingCall<io::Pause, Self::Env> {
             self.pending_call(())
+        }
+        fn propose_admin(
+            &mut self,
+            proposed: ActorId,
+        ) -> sails_rs::client::PendingCall<io::ProposeAdmin, Self::Env> {
+            self.pending_call((proposed,))
         }
         fn renounce(&mut self) -> sails_rs::client::PendingCall<io::Renounce, Self::Env> {
             self.pending_call(())
@@ -1360,11 +1416,13 @@ pub mod admin {
 
     pub mod io {
         use super::*;
-        sails_rs::io_struct_impl!(Config () -> super::RailConfig, 0, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(Pause () -> () | super::RailError, 1, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(Renounce () -> () | super::RailError, 2, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(TotalOwed () -> u128, 3, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(Unpause () -> () | super::RailError, 4, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(AcceptAdmin () -> () | super::RailError, 0, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(Config () -> super::RailConfig, 1, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(Pause () -> () | super::RailError, 2, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(ProposeAdmin (proposed: ActorId) -> () | super::RailError, 3, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(Renounce () -> () | super::RailError, 4, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(TotalOwed () -> u128, 5, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(Unpause () -> () | super::RailError, 6, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1373,20 +1431,28 @@ pub mod admin {
         #[sails_rs::sails_type(crate = sails_rs)]
         #[derive(PartialEq, Debug)]
         pub enum AdminEvents {
+            /// The admin proposed handing the role to `proposed`.
             #[codec(index = 0)]
-            Paused { by: ActorId },
+            AdminProposed { by: ActorId, proposed: ActorId },
+            /// `to` accepted the role from `from`.
             #[codec(index = 1)]
-            Renounced { by: ActorId },
+            AdminTransferred { from: ActorId, to: ActorId },
             #[codec(index = 2)]
+            Paused { by: ActorId },
+            #[codec(index = 3)]
+            Renounced { by: ActorId },
+            #[codec(index = 4)]
             Unpaused { by: ActorId },
         }
 
         impl AdminEvents {
             pub fn entry_id(&self) -> u16 {
                 match self {
-                    Self::Paused { .. } => 0,
-                    Self::Renounced { .. } => 1,
-                    Self::Unpaused { .. } => 2,
+                    Self::AdminProposed { .. } => 0,
+                    Self::AdminTransferred { .. } => 1,
+                    Self::Paused { .. } => 2,
+                    Self::Renounced { .. } => 3,
+                    Self::Unpaused { .. } => 4,
                 }
             }
         }
