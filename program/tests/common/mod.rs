@@ -1,0 +1,84 @@
+#![allow(dead_code)]
+
+use sails_rs::{
+    client::*,
+    gtest::{System, constants::EXISTENTIAL_DEPOSIT},
+    prelude::*,
+};
+use uzoza_rail_client::{UzozaRailClientCtors as _, UzozaRailClientProgram};
+
+pub const ADMIN: u64 = 100;
+pub const OWNER: u64 = 101;
+pub const AGENT: u64 = 102;
+pub const PAYEE: u64 = 103;
+pub const STRANGER: u64 = 104;
+pub const PAYEE_2: u64 = 105;
+pub const OWNER_2: u64 = 106;
+
+pub const VARA: u128 = 1_000_000_000_000;
+pub const ED: u128 = EXISTENTIAL_DEPOSIT;
+pub const VAULT_CAP: u128 = 10_000 * VARA;
+
+pub type Rail = Actor<UzozaRailClientProgram, GtestEnv>;
+
+pub struct Ctx {
+    pub env: GtestEnv,
+    pub program_id: ActorId,
+    /// Program balance right after deploy, before any deposit.
+    pub base_balance: u128,
+}
+
+impl Ctx {
+    pub async fn new() -> Self {
+        let system = System::new();
+        system.init_logger_with_default_filter("gwasm=warn,gtest=warn,sails=warn");
+        for who in [ADMIN, OWNER, AGENT, STRANGER, OWNER_2] {
+            system.mint_to(who, 1_000_000 * VARA);
+        }
+        let code_id = system.submit_code(uzoza_rail::WASM_BINARY);
+        let env = GtestEnv::new(system, ADMIN.into());
+        let program = env
+            .deploy::<UzozaRailClientProgram>(code_id, b"uzoza".to_vec())
+            .new(VAULT_CAP)
+            .await
+            .expect("deploy");
+        let program_id = program.id();
+        let base_balance = env.system().balance_of(program_id);
+        Self {
+            env,
+            program_id,
+            base_balance,
+        }
+    }
+
+    /// The rail as seen by `who`.
+    pub fn as_(&self, who: u64) -> Rail {
+        Actor::new(self.env.clone().with_actor_id(who.into()), self.program_id)
+    }
+
+    pub fn balance(&self, who: u64) -> u128 {
+        self.env.system().balance_of(ActorId::from(who))
+    }
+
+    /// The program's balance above what it held at deploy.
+    pub fn program_balance(&self) -> u128 {
+        self.env.system().balance_of(self.program_id) - self.base_balance
+    }
+
+    pub fn block(&self) -> u32 {
+        self.env.system().block_height()
+    }
+
+    /// Advances the chain by `n` blocks.
+    pub fn skip_blocks(&self, n: u32) {
+        for _ in 0..n {
+            self.env.run_next_block();
+        }
+    }
+}
+
+pub fn call_ref(n: u64) -> H256 {
+    let mut b = [0u8; 32];
+    b[24..].copy_from_slice(&n.to_be_bytes());
+    H256::from(b)
+}

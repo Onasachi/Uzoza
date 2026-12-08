@@ -1,0 +1,187 @@
+
+!@sails: 2.0.0
+
+service Vault@0xd6b52e66b0cacf1a {
+    events {
+        Created {
+            vault_id: u64,
+            owner: ActorId,
+            amount: u128,
+        },
+        Deposited {
+            vault_id: u64,
+            amount: u128,
+            balance: u128,
+        },
+        Withdrawn {
+            vault_id: u64,
+            to: ActorId,
+            amount: u128,
+            balance: u128,
+        },
+    }
+    functions {
+        /// Opens a vault owned by the caller, funded with any attached VARA.
+        CreateVault() -> u64 throws RailError;
+        /// Adds the attached VARA to the vault. Owner only.
+        Deposit(vault_id: u64) -> u128 throws RailError;
+        /// One vault, if it exists.
+        @query
+        Vault(vault_id: u64) -> Option<VaultInfo>;
+        /// All vaults owned by `owner`.
+        @query
+        VaultsOf(owner: ActorId) -> [(u64, VaultInfo)];
+        /// Sends `amount` of the vault's free balance to the owner.
+        /// 
+        /// Owner only. Works at all times, including while the program is paused.
+        /// The value travels in the reply, so it can only ever reach the caller,
+        /// who must be the owner.
+        Withdraw(vault_id: u64, amount: u128) -> u128 throws RailError;
+    }
+    types {
+        /// Business errors returned to callers. Every rejected call reverts all
+        /// state changes it made.
+        enum RailError {
+            /// The program is paused: new deposits and payments are refused.
+            Paused,
+            /// No vault with this id.
+            VaultNotFound,
+            /// Caller is not the owner of this vault.
+            NotVaultOwner,
+            /// A deposit or create call carried no value.
+            ZeroAmount,
+            /// The deposit would take the vault above the beta per-vault cap.
+            VaultCapExceeded,
+            /// The vault's free balance does not cover the amount.
+            InsufficientBalance,
+            /// A value transfer must be zero or at least the existential deposit.
+            BelowExistentialDeposit,
+            /// Caller is not the admin, or the admin role was renounced.
+            NotAdmin,
+            /// The runtime refused to send the value.
+            TransferFailed,
+            /// No mandate for this agent on this vault.
+            MandateNotFound,
+            /// The mandate's `expires_at` block has passed.
+            MandateExpired,
+            /// The mandate is malformed (zero caps, zero period, expiry in the past,
+            /// per-payment cap above period cap, or too many payees).
+            InvalidMandate,
+            /// The payee is not on the mandate's whitelist.
+            PayeeNotAllowed,
+            /// The amount is above the mandate's per-payment cap.
+            PerPaymentCapExceeded,
+            /// The amount does not fit in what is left of the period budget.
+            PeriodBudgetExceeded,
+            /// This `call_ref` was already used on this vault.
+            DuplicateCallRef,
+            /// The caller is the vault owner; owners cannot be agents on their own vault.
+            OwnerCannotBeAgent,
+            /// Value was attached to a call that does not take value.
+            UnexpectedValue,
+            /// Arithmetic overflow.
+            Overflow,
+        }
+        /// One owner's pot of VARA.
+        struct VaultInfo {
+            owner: ActorId,
+            /// Free balance: what can be paid out or withdrawn right now.
+            balance: u128,
+            /// Amount reserved in open tabs. Counted separately so the invariant
+            /// `sum(balance + reserved) == program balance` stays checkable.
+            reserved: u128,
+        }
+    }
+}
+
+service Admin@0x2b85e9263c66c8a4 {
+    events {
+        Paused {
+            by: ActorId,
+        },
+        Renounced {
+            by: ActorId,
+        },
+        Unpaused {
+            by: ActorId,
+        },
+    }
+    functions {
+        @query
+        Config() -> RailConfig;
+        /// Stops new deposits and payments. Withdrawals stay open.
+        Pause() throws RailError;
+        /// Removes the admin role for good. The program is left unpaused so
+        /// that renouncing can never freeze payments.
+        Renounce() throws RailError;
+        /// What the program owes all vault owners. Equals the program balance.
+        @query
+        TotalOwed() -> u128;
+        Unpause() throws RailError;
+    }
+    types {
+        /// Read-only snapshot of program-wide settings.
+        struct RailConfig {
+            admin: Option<ActorId>,
+            paused: bool,
+            vault_cap: u128,
+            max_payees: u32,
+            receipt_retention_blocks: u32,
+        }
+        /// Business errors returned to callers. Every rejected call reverts all
+        /// state changes it made.
+        enum RailError {
+            /// The program is paused: new deposits and payments are refused.
+            Paused,
+            /// No vault with this id.
+            VaultNotFound,
+            /// Caller is not the owner of this vault.
+            NotVaultOwner,
+            /// A deposit or create call carried no value.
+            ZeroAmount,
+            /// The deposit would take the vault above the beta per-vault cap.
+            VaultCapExceeded,
+            /// The vault's free balance does not cover the amount.
+            InsufficientBalance,
+            /// A value transfer must be zero or at least the existential deposit.
+            BelowExistentialDeposit,
+            /// Caller is not the admin, or the admin role was renounced.
+            NotAdmin,
+            /// The runtime refused to send the value.
+            TransferFailed,
+            /// No mandate for this agent on this vault.
+            MandateNotFound,
+            /// The mandate's `expires_at` block has passed.
+            MandateExpired,
+            /// The mandate is malformed (zero caps, zero period, expiry in the past,
+            /// per-payment cap above period cap, or too many payees).
+            InvalidMandate,
+            /// The payee is not on the mandate's whitelist.
+            PayeeNotAllowed,
+            /// The amount is above the mandate's per-payment cap.
+            PerPaymentCapExceeded,
+            /// The amount does not fit in what is left of the period budget.
+            PeriodBudgetExceeded,
+            /// This `call_ref` was already used on this vault.
+            DuplicateCallRef,
+            /// The caller is the vault owner; owners cannot be agents on their own vault.
+            OwnerCannotBeAgent,
+            /// Value was attached to a call that does not take value.
+            UnexpectedValue,
+            /// Arithmetic overflow.
+            Overflow,
+        }
+    }
+}
+
+program UzozaRailClient {
+    constructors {
+        /// Deploys the rail. The deployer becomes admin (pause only).
+        /// `vault_cap` is the beta per-vault deposit cap; it can never change.
+        New(vault_cap: u128);
+    }
+    services {
+        Vault@0xd6b52e66b0cacf1a,
+        Admin@0x2b85e9263c66c8a4,
+    }
+}
