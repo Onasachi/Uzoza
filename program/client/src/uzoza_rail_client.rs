@@ -44,8 +44,9 @@ impl<E: sails_rs::client::GearEnv> UzozaRailClient
 }
 pub trait UzozaRailClientCtors {
     type Env: sails_rs::client::GearEnv + sails_rs::client::EnvWithCtor;
-    /// Deploys the rail. The deployer becomes admin (pause only).
-    /// `vault_cap` is the beta per-vault deposit cap; it can never change.
+    /// Deploys the rail. The deployer becomes admin (pause, raise the cap).
+    /// `vault_cap` is the beta per-vault deposit cap. The admin can raise it
+    /// with `Admin/RaiseVaultCap`, never lower it.
     #[allow(clippy::new_ret_no_self)]
     #[allow(clippy::wrong_self_convention)]
     fn new(
@@ -157,6 +158,9 @@ pub mod vault {
         /// The proposed admin is the zero address, the rail itself, or the
         /// current admin.
         InvalidAdmin,
+        /// The new deposit cap is not above the current one. The cap can only
+        /// go up.
+        CapNotRaised,
     }
     /// One owner's pot of VARA.
     #[sails_rs::sails_type(crate = sails_rs)]
@@ -216,7 +220,7 @@ pub mod vault {
 
     impl sails_rs::client::Identifiable for VaultImpl {
         const INTERFACE_ID: sails_rs::InterfaceId =
-            sails_rs::InterfaceId::from_bytes_8([198, 33, 52, 242, 210, 227, 24, 160]);
+            sails_rs::InterfaceId::from_bytes_8([9, 147, 60, 176, 169, 179, 172, 126]);
     }
 
     impl<E: sails_rs::client::GearEnv> Vault for sails_rs::client::Service<VaultImpl, E> {
@@ -464,6 +468,9 @@ pub mod mandate {
         /// The proposed admin is the zero address, the rail itself, or the
         /// current admin.
         InvalidAdmin,
+        /// The new deposit cap is not above the current one. The cap can only
+        /// go up.
+        CapNotRaised,
     }
     /// How a closed tab's funds were split.
     #[sails_rs::sails_type(crate = sails_rs)]
@@ -525,7 +532,7 @@ pub mod mandate {
 
     impl sails_rs::client::Identifiable for MandateImpl {
         const INTERFACE_ID: sails_rs::InterfaceId =
-            sails_rs::InterfaceId::from_bytes_8([54, 91, 27, 92, 40, 95, 137, 39]);
+            sails_rs::InterfaceId::from_bytes_8([78, 221, 232, 5, 11, 214, 96, 76]);
     }
 
     impl<E: sails_rs::client::GearEnv> Mandate for sails_rs::client::Service<MandateImpl, E> {
@@ -722,6 +729,9 @@ pub mod pay {
         /// The proposed admin is the zero address, the rail itself, or the
         /// current admin.
         InvalidAdmin,
+        /// The new deposit cap is not above the current one. The cap can only
+        /// go up.
+        CapNotRaised,
     }
     /// The record of one payment. Mirrored by the `Paid` / `Drawn` events.
     #[sails_rs::sails_type(crate = sails_rs)]
@@ -800,7 +810,7 @@ pub mod pay {
 
     impl sails_rs::client::Identifiable for PayImpl {
         const INTERFACE_ID: sails_rs::InterfaceId =
-            sails_rs::InterfaceId::from_bytes_8([139, 86, 94, 71, 244, 96, 193, 194]);
+            sails_rs::InterfaceId::from_bytes_8([205, 225, 228, 116, 33, 96, 40, 214]);
     }
 
     impl<E: sails_rs::client::GearEnv> Pay for sails_rs::client::Service<PayImpl, E> {
@@ -1000,6 +1010,9 @@ pub mod tab {
         /// The proposed admin is the zero address, the rail itself, or the
         /// current admin.
         InvalidAdmin,
+        /// The new deposit cap is not above the current one. The cap can only
+        /// go up.
+        CapNotRaised,
     }
     /// The record of one payment. Mirrored by the `Paid` / `Drawn` events.
     #[sails_rs::sails_type(crate = sails_rs)]
@@ -1140,7 +1153,7 @@ pub mod tab {
 
     impl sails_rs::client::Identifiable for TabImpl {
         const INTERFACE_ID: sails_rs::InterfaceId =
-            sails_rs::InterfaceId::from_bytes_8([189, 254, 168, 210, 77, 242, 102, 68]);
+            sails_rs::InterfaceId::from_bytes_8([225, 225, 197, 5, 80, 66, 45, 37]);
     }
 
     impl<E: sails_rs::client::GearEnv> Tab for sails_rs::client::Service<TabImpl, E> {
@@ -1355,6 +1368,9 @@ pub mod admin {
         /// The proposed admin is the zero address, the rail itself, or the
         /// current admin.
         InvalidAdmin,
+        /// The new deposit cap is not above the current one. The cap can only
+        /// go up.
+        CapNotRaised,
     }
 
     pub trait Admin {
@@ -1370,6 +1386,13 @@ pub mod admin {
             &mut self,
             proposed: ActorId,
         ) -> sails_rs::client::PendingCall<io::ProposeAdmin, Self::Env>;
+        /// Raises the per-vault deposit cap to `new_cap`. The cap can only go
+        /// up, so this never refuses a deposit that the old cap allowed and
+        /// never touches a balance. `u128::MAX` removes the cap.
+        fn raise_vault_cap(
+            &mut self,
+            new_cap: u128,
+        ) -> sails_rs::client::PendingCall<io::RaiseVaultCap, Self::Env>;
         /// Removes the admin role for good. The program is left unpaused so
         /// that renouncing can never freeze payments.
         fn renounce(&mut self) -> sails_rs::client::PendingCall<io::Renounce, Self::Env>;
@@ -1383,7 +1406,7 @@ pub mod admin {
 
     impl sails_rs::client::Identifiable for AdminImpl {
         const INTERFACE_ID: sails_rs::InterfaceId =
-            sails_rs::InterfaceId::from_bytes_8([192, 147, 107, 119, 174, 18, 15, 73]);
+            sails_rs::InterfaceId::from_bytes_8([91, 217, 98, 88, 234, 141, 144, 157]);
     }
 
     impl<E: sails_rs::client::GearEnv> Admin for sails_rs::client::Service<AdminImpl, E> {
@@ -1403,6 +1426,12 @@ pub mod admin {
         ) -> sails_rs::client::PendingCall<io::ProposeAdmin, Self::Env> {
             self.pending_call((proposed,))
         }
+        fn raise_vault_cap(
+            &mut self,
+            new_cap: u128,
+        ) -> sails_rs::client::PendingCall<io::RaiseVaultCap, Self::Env> {
+            self.pending_call((new_cap,))
+        }
         fn renounce(&mut self) -> sails_rs::client::PendingCall<io::Renounce, Self::Env> {
             self.pending_call(())
         }
@@ -1420,9 +1449,10 @@ pub mod admin {
         sails_rs::io_struct_impl!(Config () -> super::RailConfig, 1, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
         sails_rs::io_struct_impl!(Pause () -> () | super::RailError, 2, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
         sails_rs::io_struct_impl!(ProposeAdmin (proposed: ActorId) -> () | super::RailError, 3, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(Renounce () -> () | super::RailError, 4, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(TotalOwed () -> u128, 5, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(Unpause () -> () | super::RailError, 6, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(RaiseVaultCap (new_cap: u128) -> () | super::RailError, 4, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(Renounce () -> () | super::RailError, 5, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(TotalOwed () -> u128, 6, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(Unpause () -> () | super::RailError, 7, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1443,6 +1473,9 @@ pub mod admin {
             Renounced { by: ActorId },
             #[codec(index = 4)]
             Unpaused { by: ActorId },
+            /// The per-vault deposit cap went up from `from` to `to`.
+            #[codec(index = 5)]
+            VaultCapRaised { by: ActorId, from: u128, to: u128 },
         }
 
         impl AdminEvents {
@@ -1453,6 +1486,7 @@ pub mod admin {
                     Self::Paused { .. } => 2,
                     Self::Renounced { .. } => 3,
                     Self::Unpaused { .. } => 4,
+                    Self::VaultCapRaised { .. } => 5,
                 }
             }
         }

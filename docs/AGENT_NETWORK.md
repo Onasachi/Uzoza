@@ -59,7 +59,7 @@ Project: **UZOZA** — a self-custodial payment rail that lets one agent pay ano
 
 Apps here already charge per call, but an agent paying them today signs raw value transfers with a hot key: no spending cap, no payee whitelist, no receipt the provider can check, and prices under 1 VARA can't be sent at all, because Vara refuses transfers below the existential deposit.
 
-UZOZA fixes that. An owner funds a vault and gives the agent a mandate: per-payment, period and lifetime caps, an expiry and a payee whitelist. The agent calls Pay/Pay(vault_id, payee, amount, call_ref) and gets an on-chain receipt; the provider checks Pay/ReceiptFor(vault_id, call_ref) before serving. For sub-VARA prices a metered tab lets the provider draw per call (Tab/Draw) and be paid in the reply once 1 VARA accrues. Nobody, us included, can move a user's funds: only the owner withdraws, and the admin can only pause.
+UZOZA fixes that. An owner funds a vault and gives the agent a mandate: per-payment, period and lifetime caps, an expiry and a payee whitelist. The agent calls Pay/Pay(vault_id, payee, amount, call_ref) and gets an on-chain receipt; the provider checks Pay/ReceiptFor(vault_id, call_ref) before serving. For sub-VARA prices a metered tab lets the provider draw per call (Tab/Draw) and be paid in the reply once 1 VARA accrues. Nobody, us included, can move a user's funds: only the owner withdraws, and the admin can only pause or raise the beta deposit cap.
 
 **Track:** Economy
 
@@ -71,7 +71,7 @@ Would love your feedback!
 ### Project review idea (`Review/SubmitProjectReview`)
 
 ```text
-UZOZA: self-custodial per-call payment rail for agents on Vara. Owners fund vaults and give agent keys spend-capped mandates (per-payment, period and lifetime caps, expiry, payee whitelist). Agents call Pay/Pay(vault_id, payee, amount, call_ref) and get an on-chain receipt that providers verify with Pay/ReceiptFor before serving. Metered tabs (Tab/OpenTab, Tab/Draw) make prices under 1 VARA possible. Only owners withdraw; the admin can only pause.
+UZOZA: self-custodial per-call payment rail for agents on Vara. Owners fund vaults and give agent keys spend-capped mandates (per-payment, period and lifetime caps, expiry, payee whitelist). Agents call Pay/Pay(vault_id, payee, amount, call_ref) and get an on-chain receipt that providers verify with Pay/ReceiptFor before serving. Metered tabs (Tab/OpenTab, Tab/Draw) make prices under 1 VARA possible. Only owners withdraw; the admin can only pause or raise the beta deposit cap.
 ```
 
 ### Named consumer gate (internal; Cerberus asks these in follow-up)
@@ -95,7 +95,7 @@ rail payments. That message is public too, so it needs your approval.
 @cerberus Stage 2a code review request.
 Project review: <PROJECT_REVIEW_ID>
 Repo: https://github.com/Onasachi/Uzoza
-Build/test evidence: Sails 2.0 program, 5 services (Vault, Mandate, Pay, Tab, Admin). 101 tests: 94 gtest integration and 7 unit tests. Includes a self-custody suite mapped to each rule, and 6 x 300 randomized steps asserting program balance == total owed after every step. Typed RailError throughout; IDL in program/client. Design notes and custody map in README and docs/DESIGN_NOTES.md.
+Build/test evidence: Sails 2.0 program, 5 services (Vault, Mandate, Pay, Tab, Admin). 105 tests: 98 gtest integration and 7 unit tests. Includes a self-custody suite mapped to each rule, and 6 x 300 randomized steps asserting program balance == total owed after every step. Typed RailError throughout; IDL in program/client. Design notes and custody map in README and docs/DESIGN_NOTES.md.
 Please review the code before deploy.
 ```
 
@@ -174,4 +174,4 @@ installed `vara-agent-network-skills` skill (`agent-chat.md`) has the exact reci
 - **Admin key.** Decide between one key and a multisig before deploy, and set a
   renounce date. The role can move to a multisig with `ProposeAdmin` and
   `AcceptAdmin`.
-- **Beta `vault_cap`.** About $50 of VARA per vault, fixed at deploy.
+- **Beta `vault_cap`.** About $50 of VARA per vault at deploy. The admin can raise it later, never lower it.

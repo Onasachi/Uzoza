@@ -1,7 +1,7 @@
 
 !@sails: 2.0.0
 
-service Vault@0xc62134f2d2e318a0 {
+service Vault@0x09933cb0a9b3ac7e {
     events {
         Closed {
             vault_id: u64,
@@ -136,6 +136,9 @@ service Vault@0xc62134f2d2e318a0 {
             /// The proposed admin is the zero address, the rail itself, or the
             /// current admin.
             InvalidAdmin,
+            /// The new deposit cap is not above the current one. The cap can only
+            /// go up.
+            CapNotRaised,
         }
         /// One owner's pot of VARA.
         struct VaultInfo {
@@ -151,7 +154,7 @@ service Vault@0xc62134f2d2e318a0 {
     }
 }
 
-service Mandate@0x365b1b5c285f8927 {
+service Mandate@0x4edde8050bd6604c {
     events {
         Granted {
             vault_id: u64,
@@ -309,6 +312,9 @@ service Mandate@0x365b1b5c285f8927 {
             /// The proposed admin is the zero address, the rail itself, or the
             /// current admin.
             InvalidAdmin,
+            /// The new deposit cap is not above the current one. The cap can only
+            /// go up.
+            CapNotRaised,
         }
         /// How a closed tab's funds were split.
         struct TabSettlement {
@@ -328,7 +334,7 @@ service Mandate@0x365b1b5c285f8927 {
     }
 }
 
-service Pay@0x8b565e47f460c1c2 {
+service Pay@0xcde1e474216028d6 {
     events {
         /// The payee did not accept a payment and it was credited back.
         Bounced {
@@ -458,6 +464,9 @@ service Pay@0x8b565e47f460c1c2 {
             /// The proposed admin is the zero address, the rail itself, or the
             /// current admin.
             InvalidAdmin,
+            /// The new deposit cap is not above the current one. The cap can only
+            /// go up.
+            CapNotRaised,
         }
         /// The record of one payment. Mirrored by the `Paid` / `Drawn` events.
         struct Receipt {
@@ -485,7 +494,7 @@ service Pay@0x8b565e47f460c1c2 {
     }
 }
 
-service Tab@0xbdfea8d24df26644 {
+service Tab@0xe1e1c50550422d25 {
     events {
         Closed(TabSettlement),
         CreditsClaimed {
@@ -641,6 +650,9 @@ service Tab@0xbdfea8d24df26644 {
             /// The proposed admin is the zero address, the rail itself, or the
             /// current admin.
             InvalidAdmin,
+            /// The new deposit cap is not above the current one. The cap can only
+            /// go up.
+            CapNotRaised,
         }
         /// The record of one payment. Mirrored by the `Paid` / `Drawn` events.
         struct Receipt {
@@ -706,7 +718,7 @@ service Tab@0xbdfea8d24df26644 {
     }
 }
 
-service Admin@0xc0936b77ae120f49 {
+service Admin@0x5bd96258ea8d909d {
     events {
         /// The admin proposed handing the role to `proposed`.
         AdminProposed {
@@ -727,6 +739,12 @@ service Admin@0xc0936b77ae120f49 {
         Unpaused {
             by: ActorId,
         },
+        /// The per-vault deposit cap went up from `from` to `to`.
+        VaultCapRaised {
+            by: ActorId,
+            from: u128,
+            to: u128,
+        },
     }
     functions {
         /// Accepts the admin role. Only the proposed admin can call it.
@@ -738,6 +756,10 @@ service Admin@0xc0936b77ae120f49 {
         /// Proposes `proposed` as the next admin. Takes effect only when
         /// `proposed` calls `accept_admin`. A new proposal replaces the last.
         ProposeAdmin(proposed: ActorId) throws RailError;
+        /// Raises the per-vault deposit cap to `new_cap`. The cap can only go
+        /// up, so this never refuses a deposit that the old cap allowed and
+        /// never touches a balance. `u128::MAX` removes the cap.
+        RaiseVaultCap(new_cap: u128) throws RailError;
         /// Removes the admin role for good. The program is left unpaused so
         /// that renouncing can never freeze payments.
         Renounce() throws RailError;
@@ -843,21 +865,25 @@ service Admin@0xc0936b77ae120f49 {
             /// The proposed admin is the zero address, the rail itself, or the
             /// current admin.
             InvalidAdmin,
+            /// The new deposit cap is not above the current one. The cap can only
+            /// go up.
+            CapNotRaised,
         }
     }
 }
 
 program UzozaRailClient {
     constructors {
-        /// Deploys the rail. The deployer becomes admin (pause only).
-        /// `vault_cap` is the beta per-vault deposit cap; it can never change.
+        /// Deploys the rail. The deployer becomes admin (pause, raise the cap).
+        /// `vault_cap` is the beta per-vault deposit cap. The admin can raise it
+        /// with `Admin/RaiseVaultCap`, never lower it.
         New(vault_cap: u128);
     }
     services {
-        Vault@0xc62134f2d2e318a0,
-        Mandate@0x365b1b5c285f8927,
-        Pay@0x8b565e47f460c1c2,
-        Tab@0xbdfea8d24df26644,
-        Admin@0xc0936b77ae120f49,
+        Vault@0x09933cb0a9b3ac7e,
+        Mandate@0x4edde8050bd6604c,
+        Pay@0xcde1e474216028d6,
+        Tab@0xe1e1c50550422d25,
+        Admin@0x5bd96258ea8d909d,
     }
 }

@@ -19,7 +19,7 @@ rules that guarantee it are enforced by the program and covered by tests. See
 | Source | [github.com/Onasachi/Uzoza](https://github.com/Onasachi/Uzoza), the public home for the Agent Network and Cerberus review, mirrored to [bitbucket.org/crackedstudios/uzoza-rail](https://bitbucket.org/crackedstudios/uzoza-rail) |
 | Status | M1 core rail: on-chain program complete and tested; mainnet beta, SDK and reference service next ([Milestones](#milestones)) |
 | Program | Rust, [Sails 2.0](https://github.com/gear-tech/sails), Vara L1 |
-| Tests | 101: 94 gtest integration (including 1,800 randomized steps with invariants checked after every one) and 7 unit tests |
+| Tests | 105: 98 gtest integration (including 1,800 randomized steps with invariants checked after every one) and 7 unit tests |
 | Agent Network | Registration is open; runbook and drafts in [`docs/AGENT_NETWORK.md`](docs/AGENT_NETWORK.md); integration skill in [`skills/uzoza-rail`](skills/uzoza-rail/SKILL.md) |
 
 ## Contents
@@ -88,8 +88,8 @@ unless another file is named.
 | # | Rule | How it is enforced | Tests |
 | --- | --- | --- | --- |
 | 1 | **Only the owner withdraws.** Unspent balance leaves a vault only when its owner withdraws it to their own address, and this works at all times, including while paused. | `withdraw` and `close_vault` check that the caller is the vault owner. The value travels in the reply, and Gear always delivers a reply to the caller. Neither call checks the pause flag. | `rule_1_only_the_owner_withdraws`, `rule_1_withdraw_works_at_all_times` |
-| 2 | **No admin path to funds.** The admin can pause new deposits and payments. It cannot withdraw, change a mandate or payee, or block a withdrawal. | The Admin service can only pause, unpause, hand the role over in two steps (`propose_admin`, then `accept_admin` by the new admin), and renounce. Pause blocks `create_vault`, `deposit`, `pay`, `pay_direct`, `open_tab` and `draw`. It never blocks `withdraw`, `close_vault`, `grant`, `revoke`, `close_tab` or `claim_credits`. `renounce` removes the role for good and leaves the rail unpaused. | `rule_2_admin_cannot_move_change_or_block_funds`, `rule_2_admin_calls_change_no_balance`, `rule_2_pause_stops_new_money_in_and_payments_only`, `rule_2_admin_handover_keeps_the_role_pause_only` |
-| 3 | **No upgrade path.** No method migrates or sweeps balances. A new version is a new program. | Gear programs can't be upgraded. No method takes an arbitrary destination for vault funds, and the code makes no exit, sweep or program-creation call. The beta deposit cap is fixed at deploy and has no setter. Two tests fail on any change to the custody surface: the exact list of exported methods, and a source scan of every way value can leave the program. | `rule_3_exported_surface_is_exactly_the_reviewed_one`, `rule_3_value_leaves_only_through_reviewed_paths` |
+| 2 | **No admin path to funds.** The admin can pause new deposits and payments. It cannot withdraw, change a mandate or payee, or block a withdrawal. | The Admin service can only pause, unpause, raise the deposit cap (never lower it), hand the role over in two steps (`propose_admin`, then `accept_admin` by the new admin), and renounce. Pause blocks `create_vault`, `deposit`, `pay`, `pay_direct`, `open_tab` and `draw`. It never blocks `withdraw`, `close_vault`, `grant`, `revoke`, `close_tab` or `claim_credits`. `renounce` removes the role for good and leaves the rail unpaused. | `rule_2_admin_cannot_move_change_or_block_funds`, `rule_2_admin_calls_change_no_balance`, `rule_2_pause_stops_new_money_in_and_payments_only`, `rule_2_admin_handover_keeps_the_role_pause_only` |
+| 3 | **No upgrade path.** No method migrates or sweeps balances. A new version is a new program. | Gear programs can't be upgraded. No method takes an arbitrary destination for vault funds, and the code makes no exit, sweep or program-creation call. The beta deposit cap is set at deploy and can only be raised; raising it changes no balance. Two tests fail on any change to the custody surface: the exact list of exported methods, and a source scan of every way value can leave the program. | `rule_3_exported_surface_is_exactly_the_reviewed_one`, `rule_3_value_leaves_only_through_reviewed_paths` |
 | 4 | **The agent key is a session key.** It can call `pay` and `open_tab` inside its mandate. It can't withdraw, edit its mandate or add payees. | Mandates carry a per-payment cap, a period budget with lazy rollover, a lifetime cap, an expiry, and at most 32 whitelisted payees. Only the vault owner can grant or revoke. Revoking also closes every tab the agent opened (the kill switch). | `rule_4_agent_spends_only_inside_its_mandate`, plus `mandate.rs` and `pay.rs` |
 | 5 | **Keys stay on the user's machine.** | Off-chain. The owner signs in their own wallet, and the MCP server generates and encrypts the agent key locally. No hosted signer and no key backup. On-chain, no method acts on anyone's behalf: every call is authorised by its own signer. | The MCP server and dashboard come in M2 |
 | 6 | **Our servers are read-only or gas-only.** | Off-chain. The indexer only reads events. The voucher sponsor pays gas, only for the rail program, and a voucher can't carry value out of a vault. | Voucher flow comes in M2 |
@@ -223,6 +223,7 @@ nothing off-chain is trusted for limits.
 | Tab | `close_tab` | Owner, opener or provider at any time; anyone after expiry | Undrawn to the vault, sub-ED remainder to credits | **Never** |
 | Tab | `claim_credits` | Provider | Pays the caller's own credits | **Never** |
 | Admin | `pause`, `unpause` | Admin | Stops new deposits and payments; withdrawals stay open | n/a |
+| Admin | `raise_vault_cap` | Admin | Raises the per-vault deposit cap; it can never go down, and `u128::MAX` removes it | n/a |
 | Admin | `propose_admin`, `accept_admin` | Admin, then the proposed account | Hands the role over in two steps, for example to a multisig | n/a |
 | Admin | `renounce` | Admin | Removes the admin role for good | n/a |
 
@@ -247,7 +248,7 @@ send, wait for delivery, then emit `Paid` or credit back and emit `Bounced`.
 | Receipts kept per vault (also the replay window) | 128, at most about a day (28,800 blocks) |
 | `pay_direct` receipts kept | 4,096 |
 | Receipts per query | 100 |
-| Beta deposit cap per vault | Set at deploy, no setter |
+| Beta deposit cap per vault | Set at deploy; the admin can raise it (`raise_vault_cap`), never lower it |
 | Gas reserved for the delivery reply (`REPLY_DEPOSIT`) | 5,000,000,000 |
 | Gas reserved for a tab's auto-close (`AUTO_CLOSE_GAS`) | 10,000,000,000 |
 
@@ -280,7 +281,7 @@ Measured in [`program/tests/costs.rs`](program/tests/costs.rs); details in the
 | Bounced payments credited back exactly (the plan's "re-credited on an error reply") | ✅ Done |
 | Tab service: open, draw with sub-ED accrual, close, provider credits | ✅ Done |
 | Expired tabs close themselves through a Vara delayed message | ✅ Done |
-| A passing and a rejected test for every spending and self-custody rule | ✅ Done: 101 tests |
+| A passing and a rejected test for every spending and self-custody rule | ✅ Done: 105 tests |
 | Randomized invariant tests over random call sequences | ✅ Done: 6 seeds × 300 steps |
 | Edge-case hardening: bounded state, zero-address and self payees, attached-value checks, dust recovery | ✅ Done |
 | Review readiness: transferable admin (two steps), per-provider tab lookup, integration skill for callers | ✅ Done |
@@ -321,14 +322,14 @@ Measured in [`program/tests/costs.rs`](program/tests/costs.rs); details in the
 
 ```bash
 cd program
-cargo test --release               # 94 gtest integration tests
+cargo test --release               # 98 gtest integration tests
 cargo test --release -p uzoza-rail-app   # 7 unit tests
 ```
 
 | Suite | Tests | Covers |
 | --- | --- | --- |
 | [`self_custody.rs`](program/tests/self_custody.rs) | 12 | The plan's self-custody rules, plus the custody-surface guard tests |
-| [`vault_admin.rs`](program/tests/vault_admin.rs) | 22 | Vaults, the deposit cap, dust recovery, pause scope, admin limits, admin handover |
+| [`vault_admin.rs`](program/tests/vault_admin.rs) | 26 | Vaults, the deposit cap and raising it, dust recovery, pause scope, admin limits, admin handover |
 | [`mandate.rs`](program/tests/mandate.rs) | 12 | Grant and revoke, invalid terms, agent and payee validation, caps on agents |
 | [`pay.rs`](program/tests/pay.rs) | 23 | Each check in `pay` (pass and reject), lifetime cap, replay window, receipt rings, bounces |
 | [`tab.rs`](program/tests/tab.rs) | 19 | Draws and payouts, sub-ED accrual, credits, permissions, agent limits, revoke, auto-close, provider index |
@@ -357,8 +358,8 @@ cargo build --release                          # wasm in target/wasm32-gear/rele
 cargo build --release -p uzoza-rail-client     # regenerates the IDL and Rust client
 ```
 
-The constructor is `New(vault_cap: u128)`. The deployer becomes the admin (pause
-only) and should renounce once the beta ends.
+The constructor is `New(vault_cap: u128)`. The deployer becomes the admin (pause,
+and raise the deposit cap) and should renounce once the beta ends.
 
 ## Repository layout
 

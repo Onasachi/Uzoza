@@ -521,3 +521,94 @@ async fn renounce_cancels_a_pending_handover() {
     );
     assert_eq!(admin.config().await.unwrap().admin, None);
 }
+
+#[tokio::test]
+async fn admin_raises_the_vault_cap_and_deposits_follow() {
+    let ctx = Ctx::new().await;
+    let mut vault = ctx.as_(OWNER).vault();
+    let id = ctx.vault_for(OWNER, VAULT_CAP).await;
+    assert_eq!(
+        vault.deposit(id).with_value(VARA).await.unwrap(),
+        Err(RailError::VaultCapExceeded)
+    );
+
+    let mut admin = ctx.as_(ADMIN).admin();
+    admin.raise_vault_cap(2 * VAULT_CAP).await.unwrap().unwrap();
+    assert_eq!(admin.config().await.unwrap().vault_cap, 2 * VAULT_CAP);
+
+    // The existing vault and a new one can both hold up to the new cap.
+    vault.deposit(id).with_value(VAULT_CAP).await.unwrap().unwrap();
+    assert_eq!(
+        vault.deposit(id).with_value(VARA).await.unwrap(),
+        Err(RailError::VaultCapExceeded)
+    );
+    ctx.vault_for(OWNER, 2 * VAULT_CAP).await;
+    assert_eq!(ctx.program_balance(), 4 * VAULT_CAP);
+    ctx.assert_solvent().await;
+}
+
+#[tokio::test]
+async fn raising_the_cap_to_max_removes_it() {
+    let ctx = Ctx::new().await;
+    let mut admin = ctx.as_(ADMIN).admin();
+    admin.raise_vault_cap(u128::MAX).await.unwrap().unwrap();
+    assert_eq!(admin.config().await.unwrap().vault_cap, u128::MAX);
+    // Nothing is above u128::MAX, so the cap is gone for good.
+    assert_eq!(
+        admin.raise_vault_cap(u128::MAX).await.unwrap(),
+        Err(AdminError::CapNotRaised)
+    );
+    ctx.vault_for(OWNER, VAULT_CAP + VARA).await;
+    ctx.assert_solvent().await;
+}
+
+#[tokio::test]
+async fn vault_cap_can_never_go_down() {
+    let ctx = Ctx::new().await;
+    let mut admin = ctx.as_(ADMIN).admin();
+    assert_eq!(
+        admin.raise_vault_cap(VAULT_CAP).await.unwrap(),
+        Err(AdminError::CapNotRaised)
+    );
+    assert_eq!(
+        admin.raise_vault_cap(VAULT_CAP - 1).await.unwrap(),
+        Err(AdminError::CapNotRaised)
+    );
+    assert_eq!(
+        admin.raise_vault_cap(0).await.unwrap(),
+        Err(AdminError::CapNotRaised)
+    );
+    assert_eq!(admin.config().await.unwrap().vault_cap, VAULT_CAP);
+}
+
+#[tokio::test]
+async fn only_the_admin_raises_the_cap() {
+    let ctx = Ctx::new().await;
+    for who in [STRANGER, OWNER, AGENT] {
+        assert_eq!(
+            ctx.as_(who)
+                .admin()
+                .raise_vault_cap(2 * VAULT_CAP)
+                .await
+                .unwrap(),
+            Err(AdminError::NotAdmin)
+        );
+    }
+    assert_eq!(
+        ctx.as_(ADMIN)
+            .admin()
+            .raise_vault_cap(2 * VAULT_CAP)
+            .with_value(VARA)
+            .await
+            .unwrap(),
+        Err(AdminError::UnexpectedValue)
+    );
+    // After renouncing, the cap stays where it is for good.
+    let mut admin = ctx.as_(ADMIN).admin();
+    admin.renounce().await.unwrap().unwrap();
+    assert_eq!(
+        admin.raise_vault_cap(2 * VAULT_CAP).await.unwrap(),
+        Err(AdminError::NotAdmin)
+    );
+    assert_eq!(admin.config().await.unwrap().vault_cap, VAULT_CAP);
+}

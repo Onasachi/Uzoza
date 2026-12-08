@@ -26,8 +26,9 @@ pub struct Program {
 
 #[program]
 impl Program {
-    /// Deploys the rail. The deployer becomes admin (pause only).
-    /// `vault_cap` is the beta per-vault deposit cap; it can never change.
+    /// Deploys the rail. The deployer becomes admin (pause, raise the cap).
+    /// `vault_cap` is the beta per-vault deposit cap. The admin can raise it
+    /// with `Admin/RaiseVaultCap`, never lower it.
     pub fn new(vault_cap: u128) -> Self {
         Self {
             state: RefCell::new(RailState::new(Syscall::message_source(), vault_cap)),

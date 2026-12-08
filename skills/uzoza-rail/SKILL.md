@@ -15,7 +15,7 @@ UZOZA is a self-custodial payment rail for AI agents on Vara mainnet. The roles:
 - **Agent** pays **providers** per call from the vault, only inside the mandate. Every payment leaves an on-chain **receipt**.
 - **Provider** verifies the receipt before serving. For prices under 1 VARA, the provider draws from a metered **tab**.
 
-Nobody but the owner can withdraw from a vault. The admin can only pause new deposits and payments, and withdrawals always stay open.
+Nobody but the owner can withdraw from a vault. The admin can only pause new deposits and payments (withdrawals always stay open) and raise the per-vault deposit cap, never lower it.
 
 ## Before you call
 
@@ -136,7 +136,7 @@ The full list is the `RailError` enum in the IDL.
 | Payees per mandate | 32 |
 | Open tabs per vault | 16 |
 | Receipts kept per vault | 128, for about a day |
-| Deposit cap per vault | Fixed at deploy |
+| Deposit cap per vault | Set at deploy; can only go up. Read it from `Admin/Config` |
 
 ## Safety
 

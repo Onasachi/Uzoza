@@ -183,6 +183,8 @@ async fn rule_2_admin_calls_change_no_balance() {
     assert_eq!(snapshot(&ctx), before);
     admin.unpause().await.unwrap().unwrap();
     assert_eq!(snapshot(&ctx), before);
+    admin.raise_vault_cap(u128::MAX).await.unwrap().unwrap();
+    assert_eq!(snapshot(&ctx), before);
     admin.renounce().await.unwrap().unwrap();
     assert_eq!(snapshot(&ctx), before);
     // Renounced: the role is gone for good.
@@ -284,8 +286,8 @@ fn rule_3_exported_surface_is_exactly_the_reviewed_one() {
                 "TabsOfProvider",
             ][..],
         ),
-        // The admin can pause, hand the role over in two steps, and
-        // renounce. Nothing else.
+        // The admin can pause, raise the deposit cap, hand the role over in
+        // two steps, and renounce. Nothing else.
         (
             "Admin",
             &[
@@ -293,6 +295,7 @@ fn rule_3_exported_surface_is_exactly_the_reviewed_one() {
                 "Config",
                 "Pause",
                 "ProposeAdmin",
+                "RaiseVaultCap",
                 "Renounce",
                 "TotalOwed",
                 "Unpause",

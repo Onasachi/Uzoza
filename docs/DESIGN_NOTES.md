@@ -116,8 +116,19 @@ above. `close_vault` removes a vault together with its mandates and receipts.
 
 ## Beta deposit cap
 
-`vault_cap` is a constructor argument, fixed at deploy with no setter. Raising
-it means deploying a new program, just as the plan specifies.
+`vault_cap` is a constructor argument. **Deviation from the plan:** the plan
+fixed it at deploy, so raising it meant a new program and every user moving
+their vault. Instead the admin can raise it with `Admin/RaiseVaultCap`, and
+never lower it (`CapNotRaised`). The beta starts at about $50 of VARA per vault
+and the limit lifts as confidence grows, with no redeploy. `u128::MAX` removes
+the cap.
+
+This gives the admin no power over funds. A higher cap only lets owners deposit
+more; it never refuses a deposit the old cap allowed, and it never touches a
+balance (`rule_2_admin_calls_change_no_balance` covers it). The cap limits what
+a vault holds at one time, counting its balance, tab reservations and payments
+in flight, not what it spends over its life. Renouncing the admin role freezes
+the cap where it stands, so raise or remove it before renouncing.
 
 ## Naming in the IDL
 

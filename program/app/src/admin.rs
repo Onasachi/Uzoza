@@ -1,12 +1,15 @@
-//! Admin service: incident pause and nothing else.
+//! Admin service: incident pause, and raising the beta deposit cap.
 //!
-//! The admin can stop new deposits and new payments. It cannot withdraw,
-//! change a mandate or payee, block a withdrawal, or touch any balance.
+//! The admin can stop new deposits and new payments, and can raise the
+//! per-vault deposit cap. It cannot lower the cap, withdraw, change a
+//! mandate or payee, block a withdrawal, or touch any balance.
 //!
 //! The role is set to the deployer at deploy, can be handed over in two
 //! steps (`propose_admin`, then `accept_admin` by the new admin, so it can
 //! move to a multisig and never to a mistyped address), and can be
-//! renounced for good. Whoever holds it gets the same pause-only power.
+//! renounced for good. Whoever holds it gets the same limited power.
+//! Renouncing also freezes the cap where it stands, so raise it first (to
+//! `u128::MAX` to remove it) if the beta limit should not outlive the role.
 //!
 //! Pause scope. While paused, these are refused: `create_vault`, `deposit`,
 //! `pay`, `pay_direct`, `open_tab` and `draw`. These always work:
@@ -38,6 +41,12 @@ pub enum AdminEvents {
     AdminTransferred {
         from: ActorId,
         to: ActorId,
+    },
+    /// The per-vault deposit cap went up from `from` to `to`.
+    VaultCapRaised {
+        by: ActorId,
+        from: u128,
+        to: u128,
     },
 }
 
@@ -143,6 +152,30 @@ impl AdminService<'_> {
         };
         self.emit_event(AdminEvents::AdminTransferred { from, to: caller })
             .expect("emit");
+        Ok(())
+    }
+
+    /// Raises the per-vault deposit cap to `new_cap`. The cap can only go
+    /// up, so this never refuses a deposit that the old cap allowed and
+    /// never touches a balance. `u128::MAX` removes the cap.
+    #[export(unwrap_result)]
+    pub fn raise_vault_cap(&mut self, new_cap: u128) -> Result<(), RailError> {
+        let by = self.ensure_admin()?;
+        let from = {
+            let mut s = self.state.borrow_mut();
+            if new_cap <= s.vault_cap {
+                return Err(RailError::CapNotRaised);
+            }
+            let from = s.vault_cap;
+            s.vault_cap = new_cap;
+            from
+        };
+        self.emit_event(AdminEvents::VaultCapRaised {
+            by,
+            from,
+            to: new_cap,
+        })
+        .expect("emit");
         Ok(())
     }
 

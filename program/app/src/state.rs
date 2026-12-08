@@ -115,6 +115,9 @@ pub enum RailError {
     /// The proposed admin is the zero address, the rail itself, or the
     /// current admin.
     InvalidAdmin,
+    /// The new deposit cap is not above the current one. The cap can only
+    /// go up.
+    CapNotRaised,
 }
 
 pub type RailResult<T> = Result<T, RailError>;
@@ -262,7 +265,7 @@ pub struct RailState {
     /// Proposed next admin, waiting to accept.
     pub pending_admin: Option<ActorId>,
     pub paused: bool,
-    /// Beta per-vault deposit cap. Set once at deploy; there is no setter.
+    /// Beta per-vault deposit cap. Set at deploy; the admin can only raise it.
     pub vault_cap: u128,
     pub next_vault_id: VaultId,
     pub vaults: BTreeMap<VaultId, VaultInfo>,
