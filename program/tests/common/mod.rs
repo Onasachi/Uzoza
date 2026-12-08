@@ -108,7 +108,7 @@ impl Ctx {
 
     /// Asserts the core invariant: what the program owes equals what it holds.
     pub async fn assert_solvent(&self) {
-        let owed = self.as_(STRANGER).admin().total_owed().await.unwrap();
+        let owed = self.as_(STRANGER).admin().total_owed().query().unwrap();
         assert_eq!(
             owed,
             self.program_balance(),
