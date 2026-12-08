@@ -170,3 +170,21 @@ nothing per block.
 **Cheaper per-call pricing with tabs.** A `draw` costs the provider about 0.1
 VARA in gas, so for per-call prices below that, draw once per batch of calls
 rather than once per call.
+
+## Gas estimation forbids `gas_available`
+
+Found by the SDK's end-to-end tests on a `gear --dev` node (2026-12-08): the
+node's gas estimator, `gear_calculateGasForHandle`, traps any program that
+calls `gas_available` ("Unable to call a forbidden function"). `open_tab`
+used it to decide whether to schedule the automatic close, so no client could
+estimate gas for opening a tab. gtest does not enforce the rule, so the
+program's own tests passed.
+
+`schedule_auto_close` now just tries the gas-limited delayed send. If the
+call cannot cover `AUTO_CLOSE_GAS`, the send is refused with an error the
+call handles, and the tab opens without auto-close, as before (the
+`NO_AUTO_CLOSE_GAS` tests still pass). A gas estimate now includes the
+reserved gas, so a client that sends the estimate gets the auto-close.
+
+Lesson: run every exported call through a real node's gas estimator before
+deploying, not only gtest. The SDK's e2e suite does this.

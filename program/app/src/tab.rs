@@ -23,9 +23,6 @@ use sails_rs::{
 /// gas (measured in `tests/costs.rs`), and waiting costs almost nothing, so
 /// this is about 2x that; the unused part is returned.
 pub const AUTO_CLOSE_GAS: u64 = 3_000_000_000;
-/// Gas the opener must have left beyond `AUTO_CLOSE_GAS` for the rest of the
-/// call; with less, the tab opens without auto-close.
-const AUTO_CLOSE_MARGIN: u64 = 2_000_000_000;
 /// Route index of the Tab service in the program (its position among the
 /// program's services, starting at 1). Covered by the auto-close tests.
 pub const TAB_ROUTE: u8 = 4;
@@ -50,12 +47,15 @@ fn close_tab_payload(tab_id: TabId) -> Vec<u8> {
 }
 
 /// Schedules a delayed `close_tab` for when the tab expires. Best effort:
-/// returns `false` without failing the call if the opener's gas cannot
-/// cover it, in which case anyone can close the tab after expiry.
+/// if the opener's gas cannot cover `AUTO_CLOSE_GAS`, the send is refused,
+/// this returns `false` and the tab opens without auto-close; anyone can
+/// close it after expiry.
+///
+/// No `gas_available` pre-check: the node's gas estimator
+/// (`gear_calculateGasForHandle`) forbids that syscall, so any client
+/// estimating gas for `open_tab` would trap. A gas-limited send is refused
+/// with an error the call can handle.
 fn schedule_auto_close(tab_id: TabId, delay: u32) -> bool {
-    if Syscall::gas_available() < AUTO_CLOSE_GAS + AUTO_CLOSE_MARGIN {
-        return false;
-    }
     sails_rs::gstd::msg::send_bytes_with_gas_delayed(
         Syscall::program_id(),
         close_tab_payload(tab_id),
