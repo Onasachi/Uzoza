@@ -5,12 +5,14 @@
 //! Services:
 //! - `Vault`: owners deposit and withdraw.
 //! - `Mandate`: owners authorise agent keys within caps.
+//! - `Pay`: agent keys pay whitelisted payees; anyone can `pay_direct`.
 //! - `Admin`: incident pause only; no path to funds.
 
 use sails_rs::{cell::RefCell, prelude::*};
 
 pub mod admin;
 pub mod mandate;
+pub mod pay;
 pub mod state;
 pub mod vault;
 
@@ -36,6 +38,10 @@ impl Program {
 
     pub fn mandate(&self) -> mandate::MandateService<'_> {
         mandate::MandateService::new(&self.state)
+    }
+
+    pub fn pay(&self) -> pay::PayService<'_> {
+        pay::PayService::new(&self.state)
     }
 
     pub fn admin(&self) -> admin::AdminService<'_> {

@@ -6,7 +6,8 @@ pub struct UzozaRailClientProgram;
 impl UzozaRailClientProgram {
     pub const ROUTE_ID_VAULT: u8 = 1;
     pub const ROUTE_ID_MANDATE: u8 = 2;
-    pub const ROUTE_ID_ADMIN: u8 = 3;
+    pub const ROUTE_ID_PAY: u8 = 3;
+    pub const ROUTE_ID_ADMIN: u8 = 4;
 }
 
 impl sails_rs::client::Program for UzozaRailClientProgram {}
@@ -15,6 +16,7 @@ pub trait UzozaRailClient {
     type Env: sails_rs::client::GearEnv;
     fn vault(&self) -> sails_rs::client::Service<vault::VaultImpl, Self::Env>;
     fn mandate(&self) -> sails_rs::client::Service<mandate::MandateImpl, Self::Env>;
+    fn pay(&self) -> sails_rs::client::Service<pay::PayImpl, Self::Env>;
     fn admin(&self) -> sails_rs::client::Service<admin::AdminImpl, Self::Env>;
 }
 
@@ -27,6 +29,9 @@ impl<E: sails_rs::client::GearEnv> UzozaRailClient
     }
     fn mandate(&self) -> sails_rs::client::Service<mandate::MandateImpl, Self::Env> {
         self.service(UzozaRailClientProgram::ROUTE_ID_MANDATE)
+    }
+    fn pay(&self) -> sails_rs::client::Service<pay::PayImpl, Self::Env> {
+        self.service(UzozaRailClientProgram::ROUTE_ID_PAY)
     }
     fn admin(&self) -> sails_rs::client::Service<admin::AdminImpl, Self::Env> {
         self.service(UzozaRailClientProgram::ROUTE_ID_ADMIN)
@@ -471,6 +476,222 @@ pub mod mandate {
 
         impl sails_rs::client::ServiceWithEvents for MandateImpl {
             type Event = MandateEvents;
+        }
+    }
+}
+
+pub mod pay {
+    use super::*;
+
+    /// Business errors returned to callers. Every rejected call reverts all
+    /// state changes it made.
+    #[sails_rs::sails_type(crate = sails_rs)]
+    #[derive(PartialEq, Clone, Debug)]
+    pub enum RailError {
+        /// The program is paused: new deposits and payments are refused.
+        Paused,
+        /// No vault with this id.
+        VaultNotFound,
+        /// Caller is not the owner of this vault.
+        NotVaultOwner,
+        /// A deposit or create call carried no value.
+        ZeroAmount,
+        /// The deposit would take the vault above the beta per-vault cap.
+        VaultCapExceeded,
+        /// The vault's free balance does not cover the amount.
+        InsufficientBalance,
+        /// A value transfer must be zero or at least the existential deposit.
+        BelowExistentialDeposit,
+        /// Caller is not the admin, or the admin role was renounced.
+        NotAdmin,
+        /// The runtime refused to send the value.
+        TransferFailed,
+        /// No mandate for this agent on this vault.
+        MandateNotFound,
+        /// The mandate's `expires_at` block has passed.
+        MandateExpired,
+        /// The mandate is malformed (zero caps, zero period, expiry in the past,
+        /// per-payment cap above period cap, or too many payees).
+        InvalidMandate,
+        /// The payee is not on the mandate's whitelist.
+        PayeeNotAllowed,
+        /// The amount is above the mandate's per-payment cap.
+        PerPaymentCapExceeded,
+        /// The amount does not fit in what is left of the period budget.
+        PeriodBudgetExceeded,
+        /// This `call_ref` was already used on this vault.
+        DuplicateCallRef,
+        /// The caller is the vault owner; owners cannot be agents on their own vault.
+        OwnerCannotBeAgent,
+        /// Value was attached to a call that does not take value.
+        UnexpectedValue,
+        /// Arithmetic overflow.
+        Overflow,
+    }
+    /// The record of one payment. Mirrored by the `Paid` / `Drawn` events.
+    #[sails_rs::sails_type(crate = sails_rs)]
+    #[derive(PartialEq, Clone, Debug)]
+    pub struct Receipt {
+        pub id: u64,
+        pub kind: ReceiptKind,
+        /// `None` for `pay_direct`.
+        pub vault_id: Option<u64>,
+        /// Who signed the payment: agent key, direct payer, or the provider for draws.
+        pub agent: ActorId,
+        pub payee: ActorId,
+        pub amount: u128,
+        pub call_ref: H256,
+        pub block: u32,
+    }
+    #[sails_rs::sails_type(crate = sails_rs)]
+    #[derive(PartialEq, Clone, Debug)]
+    pub enum ReceiptKind {
+        /// `pay` from a vault by an agent key.
+        Pay,
+        /// `pay_direct` with attached value, no vault.
+        Direct,
+        /// `draw` from a tab by a provider.
+        Draw,
+    }
+
+    pub trait Pay {
+        type Env: sails_rs::client::GearEnv;
+        /// The recent `pay_direct` receipt from `payer` for `call_ref`.
+        fn direct_receipt_for(
+            &self,
+            payer: ActorId,
+            call_ref: H256,
+        ) -> sails_rs::client::PendingCall<io::DirectReceiptFor, Self::Env>;
+        /// Pays `amount` from `vault_id` to `payee`, signed by an agent key
+        /// holding a mandate on the vault. Returns the receipt.
+        fn pay(
+            &mut self,
+            vault_id: u64,
+            payee: ActorId,
+            amount: u128,
+            call_ref: H256,
+        ) -> sails_rs::client::PendingCall<io::Pay, Self::Env>;
+        /// Forwards the attached VARA to `payee` and emits a receipt. No vault
+        /// needed: this is how agent programs pay with a single message.
+        fn pay_direct(
+            &mut self,
+            payee: ActorId,
+            call_ref: H256,
+        ) -> sails_rs::client::PendingCall<io::PayDirect, Self::Env>;
+        /// A retained receipt by id.
+        fn receipt(&self, id: u64) -> sails_rs::client::PendingCall<io::Receipt, Self::Env>;
+        /// The recent receipt for `call_ref` on `vault_id`, if still retained.
+        /// Lets a provider program confirm a payment with a query.
+        fn receipt_for(
+            &self,
+            vault_id: u64,
+            call_ref: H256,
+        ) -> sails_rs::client::PendingCall<io::ReceiptFor, Self::Env>;
+        /// Up to `limit` most recent retained receipts touching `vault_id`,
+        /// newest first.
+        fn recent_receipts(
+            &self,
+            vault_id: u64,
+            limit: u32,
+        ) -> sails_rs::client::PendingCall<io::RecentReceipts, Self::Env>;
+    }
+
+    pub struct PayImpl;
+
+    impl sails_rs::client::Identifiable for PayImpl {
+        const INTERFACE_ID: sails_rs::InterfaceId =
+            sails_rs::InterfaceId::from_bytes_8([245, 16, 159, 248, 115, 39, 205, 179]);
+    }
+
+    impl<E: sails_rs::client::GearEnv> Pay for sails_rs::client::Service<PayImpl, E> {
+        type Env = E;
+        fn direct_receipt_for(
+            &self,
+            payer: ActorId,
+            call_ref: H256,
+        ) -> sails_rs::client::PendingCall<io::DirectReceiptFor, Self::Env> {
+            self.pending_call((payer, call_ref))
+        }
+        fn pay(
+            &mut self,
+            vault_id: u64,
+            payee: ActorId,
+            amount: u128,
+            call_ref: H256,
+        ) -> sails_rs::client::PendingCall<io::Pay, Self::Env> {
+            self.pending_call((vault_id, payee, amount, call_ref))
+        }
+        fn pay_direct(
+            &mut self,
+            payee: ActorId,
+            call_ref: H256,
+        ) -> sails_rs::client::PendingCall<io::PayDirect, Self::Env> {
+            self.pending_call((payee, call_ref))
+        }
+        fn receipt(&self, id: u64) -> sails_rs::client::PendingCall<io::Receipt, Self::Env> {
+            self.pending_call((id,))
+        }
+        fn receipt_for(
+            &self,
+            vault_id: u64,
+            call_ref: H256,
+        ) -> sails_rs::client::PendingCall<io::ReceiptFor, Self::Env> {
+            self.pending_call((vault_id, call_ref))
+        }
+        fn recent_receipts(
+            &self,
+            vault_id: u64,
+            limit: u32,
+        ) -> sails_rs::client::PendingCall<io::RecentReceipts, Self::Env> {
+            self.pending_call((vault_id, limit))
+        }
+    }
+
+    pub mod io {
+        use super::*;
+        sails_rs::io_struct_impl!(DirectReceiptFor (payer: ActorId, call_ref: H256) -> super::Option<super::Receipt, >, 0, <super::PayImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(Pay (vault_id: u64, payee: ActorId, amount: u128, call_ref: H256) -> super::Receipt | super::RailError, 1, <super::PayImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(PayDirect (payee: ActorId, call_ref: H256) -> super::Receipt | super::RailError, 2, <super::PayImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(Receipt (id: u64) -> super::Option<super::Receipt, >, 3, <super::PayImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(ReceiptFor (vault_id: u64, call_ref: H256) -> super::Option<super::Receipt, >, 4, <super::PayImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(RecentReceipts (vault_id: u64, limit: u32) -> Vec<super::Receipt>, 5, <super::PayImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub mod events {
+        use super::*;
+        #[sails_rs::sails_type(crate = sails_rs)]
+        #[derive(PartialEq, Debug)]
+        pub enum PayEvents {
+            /// A payment was made. This event is the permanent receipt.
+            #[codec(index = 0)]
+            Paid(Receipt),
+        }
+
+        impl PayEvents {
+            pub fn entry_id(&self) -> u16 {
+                match self {
+                    Self::Paid { .. } => 0,
+                }
+            }
+        }
+
+        impl sails_rs::client::Event for PayEvents {
+            fn decode_event(
+                route: &sails_rs::client::RouteIdx,
+                payload: impl AsRef<[u8]>,
+            ) -> Result<Self, sails_rs::scale_codec::Error> {
+                sails_rs::client::decode_event_v2::<Self>(route.0, payload)
+            }
+        }
+
+        impl sails_rs::client::Identifiable for PayEvents {
+            const INTERFACE_ID: sails_rs::InterfaceId =
+                <PayImpl as sails_rs::client::Identifiable>::INTERFACE_ID;
+        }
+
+        impl sails_rs::client::ServiceWithEvents for PayImpl {
+            type Event = PayEvents;
         }
     }
 }
