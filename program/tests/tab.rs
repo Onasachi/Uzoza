@@ -15,6 +15,10 @@ use uzoza_rail_client::{
 };
 
 const TENTH: u128 = VARA / 10;
+/// Enough gas to open a tab, too little to also reserve `AUTO_CLOSE_GAS`
+/// for the delayed close: such a tab stays open after expiry until someone
+/// closes it.
+const NO_AUTO_CLOSE_GAS: u64 = 12_000_000_000;
 
 /// A vault with 100 VARA. Returns the context and the vault id.
 async fn setup() -> (Ctx, u64) {
@@ -270,10 +274,12 @@ async fn draw_refused_after_expiry_and_while_paused() {
         .as_(OWNER)
         .tab()
         .open_tab(id, PROVIDER.into(), 5 * VARA, VARA, ctx.block() + 10)
+        .with_gas_limit(NO_AUTO_CLOSE_GAS)
         .await
         .unwrap()
         .unwrap();
     let mut tab = ctx.as_(PROVIDER).tab();
+    assert!(!tab.tab(tab_id).await.unwrap().unwrap().auto_close);
 
     ctx.as_(ADMIN).admin().pause().await.unwrap().unwrap();
     assert_eq!(
@@ -472,6 +478,7 @@ async fn who_can_close_a_tab() {
         ctx.as_(AGENT)
             .tab()
             .open_tab(id, PROVIDER.into(), VARA, VARA, exp)
+            .with_gas_limit(NO_AUTO_CLOSE_GAS)
             .await
             .unwrap()
             .unwrap()
@@ -491,7 +498,8 @@ async fn who_can_close_a_tab() {
     ctx.as_(PROVIDER).tab().close_tab(t).await.unwrap().unwrap();
     let t = open_by_agent().await;
     ctx.as_(OWNER).tab().close_tab(t).await.unwrap().unwrap();
-    // After expiry anyone can, which returns the funds to the vault.
+    // After expiry anyone can, which returns the funds to the vault. This is
+    // the fallback when no delayed close was scheduled.
     let t = open_by_agent().await;
     ctx.skip_blocks(50);
     ctx.as_(STRANGER).tab().close_tab(t).await.unwrap().unwrap();
@@ -642,4 +650,99 @@ async fn tab_draws_and_payments_share_the_vault_replay_guard() {
             .unwrap(),
         Err(RailError::DuplicateCallRef)
     );
+}
+
+// --- Expired tabs close themselves through a delayed message ---
+
+#[tokio::test]
+async fn expired_tab_closes_itself() {
+    let (ctx, id) = setup().await;
+    let mut tab = ctx.as_(PROVIDER).tab();
+    let mut events = ctx.as_(STRANGER).tab().listen().await.unwrap();
+    let tab_id = ctx
+        .as_(OWNER)
+        .tab()
+        .open_tab(id, PROVIDER.into(), 5 * VARA, VARA, ctx.block() + 10)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(tab.tab(tab_id).await.unwrap().unwrap().auto_close);
+    tab.draw(tab_id, 4 * TENTH, call_ref(1))
+        .await
+        .unwrap()
+        .unwrap();
+
+    ctx.skip_blocks(12);
+    // Nobody called close_tab: the delayed message did.
+    assert!(tab.tab(tab_id).await.unwrap().is_none());
+    let vault = ctx.as_(OWNER).vault().vault(id).await.unwrap().unwrap();
+    assert_eq!(vault.balance, 100 * VARA - 4 * TENTH);
+    assert_eq!(vault.reserved, 0);
+    assert_eq!(tab.credits_of(PROVIDER.into()).await.unwrap(), 4 * TENTH);
+    // Opened, Drawn, then Closed by the rail itself.
+    let mut closed = None;
+    for _ in 0..3 {
+        if let (_, TabEvents::Closed(s)) = events.next().await.unwrap() {
+            closed = Some(s);
+        }
+    }
+    let closed = closed.expect("a Closed event");
+    assert_eq!(closed.tab_id, tab_id);
+    assert_eq!(closed.returned_to_vault, 5 * VARA - 4 * TENTH);
+    assert_eq!(closed.credited_to_provider, 4 * TENTH);
+    // The vault can now be closed, with nothing left behind.
+    assert_eq!(
+        ctx.as_(OWNER).vault().close_vault(id).await.unwrap(),
+        Ok(100 * VARA - 4 * TENTH)
+    );
+    ctx.assert_solvent().await;
+}
+
+#[tokio::test]
+async fn delayed_close_after_a_manual_close_is_harmless() {
+    let (ctx, id) = setup().await;
+    let tab_id = ctx
+        .as_(OWNER)
+        .tab()
+        .open_tab(id, PROVIDER.into(), 5 * VARA, VARA, ctx.block() + 10)
+        .await
+        .unwrap()
+        .unwrap();
+    ctx.as_(OWNER)
+        .tab()
+        .close_tab(tab_id)
+        .await
+        .unwrap()
+        .unwrap();
+    // A new tab gets a new id, so the old delayed close cannot touch it.
+    let next = owner_tab(&ctx, id, 3 * VARA, VARA).await;
+    assert_ne!(next, tab_id);
+    ctx.skip_blocks(12);
+    let vault = ctx.as_(OWNER).vault().vault(id).await.unwrap().unwrap();
+    assert_eq!(vault.balance, 97 * VARA);
+    assert_eq!(vault.reserved, 3 * VARA);
+    assert!(ctx.as_(OWNER).tab().tab(next).await.unwrap().is_some());
+    ctx.assert_solvent().await;
+}
+
+#[tokio::test]
+async fn opener_without_gas_for_auto_close_still_gets_a_tab() {
+    let (ctx, id) = setup().await;
+    let tab_id = ctx
+        .as_(OWNER)
+        .tab()
+        .open_tab(id, PROVIDER.into(), 5 * VARA, VARA, ctx.block() + 10)
+        .with_gas_limit(NO_AUTO_CLOSE_GAS)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut tab = ctx.as_(STRANGER).tab();
+    assert!(!tab.tab(tab_id).await.unwrap().unwrap().auto_close);
+    ctx.skip_blocks(12);
+    // Still open after expiry, and anyone can close it.
+    assert!(tab.tab(tab_id).await.unwrap().is_some());
+    tab.close_tab(tab_id).await.unwrap().unwrap();
+    let vault = ctx.as_(OWNER).vault().vault(id).await.unwrap().unwrap();
+    assert_eq!(vault.balance, 100 * VARA);
+    ctx.assert_solvent().await;
 }

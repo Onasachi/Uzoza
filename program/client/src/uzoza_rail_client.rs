@@ -1029,6 +1029,9 @@ pub mod tab {
         pub opened_at: u32,
         /// Block from which draws are refused and anyone can close the tab.
         pub expires_at: u32,
+        /// Whether a delayed message will close the tab at `expires_at`. If not
+        /// (the opener did not attach enough gas), anyone can close it then.
+        pub auto_close: bool,
     }
     /// How a closed tab's funds were split.
     #[sails_rs::sails_type(crate = sails_rs)]
@@ -1090,6 +1093,10 @@ pub mod tab {
         /// the mandate, and the whole `limit` counts against its period and
         /// lifetime budgets when the tab opens. Undrawn amounts return to the
         /// vault on close but not to the agent's budget.
+        ///
+        /// The rail schedules a delayed message that closes the tab when it
+        /// expires, paid from the opener's gas (`AUTO_CLOSE_GAS`). Anyone can
+        /// also close an expired tab, as the fallback.
         fn open_tab(
             &mut self,
             vault_id: u64,
@@ -1108,7 +1115,7 @@ pub mod tab {
 
     impl sails_rs::client::Identifiable for TabImpl {
         const INTERFACE_ID: sails_rs::InterfaceId =
-            sails_rs::InterfaceId::from_bytes_8([202, 105, 78, 139, 146, 14, 38, 100]);
+            sails_rs::InterfaceId::from_bytes_8([200, 155, 127, 78, 64, 46, 93, 220]);
     }
 
     impl<E: sails_rs::client::GearEnv> Tab for sails_rs::client::Service<TabImpl, E> {

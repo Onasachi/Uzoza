@@ -470,7 +470,7 @@ service Pay@0xbda34cb53e7095b6 {
     }
 }
 
-service Tab@0xca694e8b920e2664 {
+service Tab@0xc89b7f4e402e5ddc {
     events {
         Closed(TabSettlement),
         CreditsClaimed {
@@ -519,6 +519,10 @@ service Tab@0xca694e8b920e2664 {
         /// the mandate, and the whole `limit` counts against its period and
         /// lifetime budgets when the tab opens. Undrawn amounts return to the
         /// vault on close but not to the agent's budget.
+        /// 
+        /// The rail schedules a delayed message that closes the tab when it
+        /// expires, paid from the opener's gas (`AUTO_CLOSE_GAS`). Anyone can
+        /// also close an expired tab, as the fallback.
         OpenTab(vault_id: u64, provider: ActorId, limit: u128, per_draw_cap: u128, expires_at: u32) -> u64 throws RailError;
         /// One open tab.
         @query
@@ -657,6 +661,9 @@ service Tab@0xca694e8b920e2664 {
             opened_at: u32,
             /// Block from which draws are refused and anyone can close the tab.
             expires_at: u32,
+            /// Whether a delayed message will close the tab at `expires_at`. If not
+            /// (the opener did not attach enough gas), anyone can close it then.
+            auto_close: bool,
         }
         /// How a closed tab's funds were split.
         struct TabSettlement {
@@ -805,7 +812,7 @@ program UzozaRailClient {
         Vault@0xefc02b36eb54e18c,
         Mandate@0xe5c460eaf5ceace0,
         Pay@0xbda34cb53e7095b6,
-        Tab@0xca694e8b920e2664,
+        Tab@0xc89b7f4e402e5ddc,
         Admin@0x10013bdd06251eae,
     }
 }

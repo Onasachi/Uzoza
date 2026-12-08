@@ -214,6 +214,9 @@ pub struct TabInfo {
     pub opened_at: u32,
     /// Block from which draws are refused and anyone can close the tab.
     pub expires_at: u32,
+    /// Whether a delayed message will close the tab at `expires_at`. If not
+    /// (the opener did not attach enough gas), anyone can close it then.
+    pub auto_close: bool,
 }
 
 impl TabInfo {

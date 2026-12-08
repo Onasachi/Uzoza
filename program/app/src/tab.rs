@@ -12,7 +12,57 @@
 //! the provider claims with `claim_credits`; nobody else can move them.
 
 use crate::state::*;
-use sails_rs::{cell::RefCell, prelude::*};
+use sails_rs::{
+    cell::RefCell,
+    meta::{HeaderLength, MINIMAL_HLEN, SailsMessageHeader, ServiceMeta, Version},
+    prelude::*,
+};
+
+/// Gas reserved, from the opener's gas, for the delayed message that closes
+/// a tab when it expires.
+pub const AUTO_CLOSE_GAS: u64 = 10_000_000_000;
+/// Gas the opener must have left beyond `AUTO_CLOSE_GAS` for the rest of the
+/// call; with less, the tab opens without auto-close.
+const AUTO_CLOSE_MARGIN: u64 = 5_000_000_000;
+/// Route index of the Tab service in the program (its position among the
+/// program's services, starting at 1). Covered by the auto-close tests.
+pub const TAB_ROUTE: u8 = 4;
+
+/// The Sails payload for `Tab::close_tab(tab_id)`, sent by the rail to itself.
+fn close_tab_payload(tab_id: TabId) -> Vec<u8> {
+    let entry_id = <TabService<'static> as ServiceMeta>::METHODS
+        .iter()
+        .find(|m| m.name == "CloseTab")
+        .expect("Tab service exports CloseTab")
+        .entry_id;
+    let header = SailsMessageHeader::new(
+        Version::v1(),
+        HeaderLength::new(MINIMAL_HLEN).expect("minimal header length is valid"),
+        <TabService<'static> as sails_rs::meta::Identifiable>::INTERFACE_ID,
+        TAB_ROUTE,
+        entry_id,
+    );
+    let mut payload = header.to_bytes();
+    (tab_id,).encode_to(&mut payload);
+    payload
+}
+
+/// Schedules a delayed `close_tab` for when the tab expires. Best effort:
+/// returns `false` without failing the call if the opener's gas cannot
+/// cover it, in which case anyone can close the tab after expiry.
+fn schedule_auto_close(tab_id: TabId, delay: u32) -> bool {
+    if Syscall::gas_available() < AUTO_CLOSE_GAS + AUTO_CLOSE_MARGIN {
+        return false;
+    }
+    sails_rs::gstd::msg::send_bytes_with_gas_delayed(
+        Syscall::program_id(),
+        close_tab_payload(tab_id),
+        AUTO_CLOSE_GAS,
+        0,
+        delay,
+    )
+    .is_ok()
+}
 
 #[event]
 #[sails_type]
@@ -69,6 +119,10 @@ impl TabService<'_> {
     /// the mandate, and the whole `limit` counts against its period and
     /// lifetime budgets when the tab opens. Undrawn amounts return to the
     /// vault on close but not to the agent's budget.
+    ///
+    /// The rail schedules a delayed message that closes the tab when it
+    /// expires, paid from the opener's gas (`AUTO_CLOSE_GAS`). Anyone can
+    /// also close an expired tab, as the fallback.
     #[export(unwrap_result)]
     pub fn open_tab(
         &mut self,
@@ -81,7 +135,7 @@ impl TabService<'_> {
         let opener = Syscall::message_source();
         let now = Syscall::block_height();
         ensure_no_value()?;
-        let (tab_id, tab) = {
+        let tab_id = {
             let mut s = self.state.borrow_mut();
             s.ensure_not_paused()?;
             if limit == 0 || per_draw_cap == 0 || per_draw_cap > limit || expires_at <= now {
@@ -129,10 +183,19 @@ impl TabService<'_> {
                 paid: 0,
                 opened_at: now,
                 expires_at,
+                auto_close: false,
             };
-            s.tabs.insert(tab_id, tab.clone());
+            s.tabs.insert(tab_id, tab);
             s.tabs_by_vault.entry(vault_id).or_default().insert(tab_id);
-            (tab_id, tab)
+            tab_id
+        };
+        // An expired tab closes itself through a delayed message.
+        let auto_close = schedule_auto_close(tab_id, expires_at - now);
+        let tab = {
+            let mut s = self.state.borrow_mut();
+            let tab = s.tabs.get_mut(&tab_id).expect("tab was just opened");
+            tab.auto_close = auto_close;
+            tab.clone()
         };
         self.emit_event(TabEvents::Opened { tab_id, tab })
             .expect("emit");

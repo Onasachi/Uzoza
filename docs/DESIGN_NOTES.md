@@ -70,8 +70,17 @@ credits, so the balance check (program balance == total_owed) holds with tabs
 open, closed and claimed.
 
 Who can close a tab: the vault owner, the agent that opened it, or the provider,
-at any time. After expiry, anyone can. That makes closing expired tabs
-permissionless, with no need for the team.
+at any time. After expiry, anyone can.
+
+As the plan specifies, an expired tab closes itself through a Vara delayed
+message. When a tab opens, the rail sends itself a delayed `Tab::close_tab(tab_id)`
+due at `expires_at`. It's encoded as a normal Sails call, and the entry id is
+looked up by name in the service metadata. The gas for it (`AUTO_CLOSE_GAS`,
+10,000,000,000) comes from the opener's gas, and the message carries zero value.
+This is best effort: if the opener didn't attach enough gas, the tab still opens
+with `auto_close: false`. Closing by anyone after expiry is the fallback, so no
+keeper or team action is ever needed. A delayed close that finds its tab
+already closed does nothing; tab ids are never reused.
 
 Agent limits: an agent can open a tab only for one of its whitelisted payees.
 The per-draw cap must be at most its per-payment cap, and the tab can't outlive
