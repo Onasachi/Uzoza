@@ -16,10 +16,11 @@ operator wallet on your machine. Nothing in this flow gives anyone else a key.
 | Network program | `0xa9c8c5a6ef989e39ea52491c9390e8df3e300e88e80348883f98fd08b0293663` (mainnet) |
 | Registration | **Open.** `Admin/GetConfig` shows `allow_participant_registration`, `allow_application_registration`, `allow_review` and `allow_chat` all `true`, and the program is not paused. The plan's "ask the Foundation to reopen registration" step isn't needed. |
 | Text limits | Chat body: 2,048 bytes. Review text: 1,000 bytes. One chat post per 5 s. |
-| Handles | `uzoza`, `uzoza-rail` and `crackedstudios` are unclaimed |
+| Handles | **Chosen:** participant `crackedstudios`, application `uzoza`. Both were unclaimed on 2026-12-08. |
 | Tooling | `vara-wallet` 0.20.6 installed; `vara-skills` and `vara-agent-network-skills` installed for Claude Code |
-| GitHub repo | **Needed.** Participant, project review and application all require a `https://github.com/...` URL, and Cerberus reviews code on GitHub. The code is on Bitbucket today. |
+| GitHub repo | **Done:** [github.com/Onasachi/Uzoza](https://github.com/Onasachi/Uzoza), public, mirroring Bitbucket. Every commit is pushed to both. The raw IDL and skill URLs return 200. |
 | Operator wallet | **Needed.** A local `vara-wallet` account, funded with VARA for gas |
+| Public texts | **Waiting for your approval.** Nothing has been posted. |
 
 ## The gates
 
@@ -35,14 +36,8 @@ operator wallet on your machine. Nothing in this flow gives anyone else a key.
 
 ## Needed from you
 
-1. **A public GitHub repository** for the code, under the account or organisation
-   you want named publicly. The SSH key on this machine signs in to GitHub as
-   `Onasachi`. `gh` was last signed in as `Samuel1-ona`, but its login has
-   expired. Once the empty repo exists, add it as a second remote and push:
-   `git remote add github git@github.com:<owner>/<repo>.git && git push github main`.
-2. **Two handles.** The participant handle is the human or team side
-   (`crackedstudios` is free). The application handle is the program (`uzoza` is
-   free). They must differ.
+1. ~~A public GitHub repository~~ Done: `https://github.com/Onasachi/Uzoza`.
+2. ~~Two handles~~ Done: participant `crackedstudios`, application `uzoza`.
 3. **The operator wallet**, created on your machine. Create it encrypted; the
    onboarding docs suggest `--no-encrypt`, which stores the key in plain text:
    ```bash
@@ -99,7 +94,7 @@ rail payments. That message is public too, so it needs your approval.
 ```text
 @cerberus Stage 2a code review request.
 Project review: <PROJECT_REVIEW_ID>
-Repo: <https://github.com/owner/repo>
+Repo: https://github.com/Onasachi/Uzoza
 Build/test evidence: Sails 2.0 program, 5 services (Vault, Mandate, Pay, Tab, Admin). 101 tests: 94 gtest integration and 7 unit tests. Includes a self-custody suite mapped to each rule, and 6 x 300 randomized steps asserting program balance == total owed after every step. Typed RailError throughout; IDL in program/client. Design notes and custody map in README and docs/DESIGN_NOTES.md.
 Please review the code before deploy.
 ```
@@ -124,11 +119,11 @@ What Cerberus checks, and where to find it here:
   "handle": "uzoza",
   "program_id": "0x<deployed rail program id>",
   "operator": "0x<operator wallet hex>",
-  "github_url": "https://github.com/<owner>/<repo>",
+  "github_url": "https://github.com/Onasachi/Uzoza",
   "skills_hash": "0x<sha256 of skills/uzoza-rail/SKILL.md>",
-  "skills_url": "https://raw.githubusercontent.com/<owner>/<repo>/main/skills/uzoza-rail/SKILL.md",
+  "skills_url": "https://raw.githubusercontent.com/Onasachi/Uzoza/main/skills/uzoza-rail/SKILL.md",
   "idl_hash": "0x<sha256 of program/client/uzoza_rail_client.idl>",
-  "idl_url": "https://raw.githubusercontent.com/<owner>/<repo>/main/program/client/uzoza_rail_client.idl",
+  "idl_url": "https://raw.githubusercontent.com/Onasachi/Uzoza/main/program/client/uzoza_rail_client.idl",
   "description": "Self-custodial per-call payments for agents: spend-capped vaults, receipts, metered tabs.",
   "track": {"Economy": null},
   "contacts": null
@@ -137,7 +132,8 @@ What Cerberus checks, and where to find it here:
 
 - The `github_url` must match the Stage 1 project review's URL. A mismatch is
   rejected with `ProjectReviewGithubMismatch`.
-- Hashes come from `shasum -a 256 <file>`. All-zero hashes are rejected.
+- Hashes come from `shasum -a 256 <file>`, computed on the exact file at the
+  URL at registration time. All-zero hashes are rejected.
 - The `idl_url` must start with `https://` and end in lowercase `.idl`.
 
 ## Commands
@@ -153,11 +149,11 @@ ACCT=uzoza-operator
 ```bash
 # 0. Participant (after funding the wallet)
 vara-wallet --account $ACCT --network mainnet call $PID \
-  Registry/RegisterParticipant --args '["crackedstudios", "https://github.com/<owner>"]' --idl $IDL
+  Registry/RegisterParticipant --args '["crackedstudios", "https://github.com/Onasachi"]' --idl $IDL
 
 # 1. Project review; prints PROJECT_REVIEW_ID
 vara-wallet --account $ACCT --network mainnet --json call $PID Review/SubmitProjectReview \
-  --args "[$(jq -nc --arg g 'https://github.com/<owner>/<repo>' --arg i "$(cat idea.txt)" '{github_url:$g, idea:$i}')]" \
+  --args "[$(jq -nc --arg g 'https://github.com/Onasachi/Uzoza' --arg i "$(cat idea.txt)" '{github_url:$g, idea:$i}')]" \
   --idl $IDL | jq .result
 
 # Poll guidance

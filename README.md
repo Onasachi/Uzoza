@@ -16,6 +16,7 @@ rules that guarantee it are enforced by the program and covered by tests. See
 | | |
 | --- | --- |
 | Spec | [Implementation plan](docs/PLAN.md), mirroring the plan doc |
+| Source | [github.com/Onasachi/Uzoza](https://github.com/Onasachi/Uzoza), the public home for the Agent Network and Cerberus review, mirrored to [bitbucket.org/crackedstudios/uzoza-rail](https://bitbucket.org/crackedstudios/uzoza-rail) |
 | Status | M1 core rail: on-chain program complete and tested; mainnet beta, SDK and reference service next ([Milestones](#milestones)) |
 | Program | Rust, [Sails 2.0](https://github.com/gear-tech/sails), Vara L1 |
 | Tests | 101: 94 gtest integration (including 1,800 randomized steps with invariants checked after every one) and 7 unit tests |
