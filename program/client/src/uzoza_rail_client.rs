@@ -5,7 +5,8 @@ pub struct UzozaRailClientProgram;
 
 impl UzozaRailClientProgram {
     pub const ROUTE_ID_VAULT: u8 = 1;
-    pub const ROUTE_ID_ADMIN: u8 = 2;
+    pub const ROUTE_ID_MANDATE: u8 = 2;
+    pub const ROUTE_ID_ADMIN: u8 = 3;
 }
 
 impl sails_rs::client::Program for UzozaRailClientProgram {}
@@ -13,6 +14,7 @@ impl sails_rs::client::Program for UzozaRailClientProgram {}
 pub trait UzozaRailClient {
     type Env: sails_rs::client::GearEnv;
     fn vault(&self) -> sails_rs::client::Service<vault::VaultImpl, Self::Env>;
+    fn mandate(&self) -> sails_rs::client::Service<mandate::MandateImpl, Self::Env>;
     fn admin(&self) -> sails_rs::client::Service<admin::AdminImpl, Self::Env>;
 }
 
@@ -22,6 +24,9 @@ impl<E: sails_rs::client::GearEnv> UzozaRailClient
     type Env = E;
     fn vault(&self) -> sails_rs::client::Service<vault::VaultImpl, Self::Env> {
         self.service(UzozaRailClientProgram::ROUTE_ID_VAULT)
+    }
+    fn mandate(&self) -> sails_rs::client::Service<mandate::MandateImpl, Self::Env> {
+        self.service(UzozaRailClientProgram::ROUTE_ID_MANDATE)
     }
     fn admin(&self) -> sails_rs::client::Service<admin::AdminImpl, Self::Env> {
         self.service(UzozaRailClientProgram::ROUTE_ID_ADMIN)
@@ -242,6 +247,230 @@ pub mod vault {
 
         impl sails_rs::client::ServiceWithEvents for VaultImpl {
             type Event = VaultEvents;
+        }
+    }
+}
+
+pub mod mandate {
+    use super::*;
+
+    /// What an agent key may spend from one vault.
+    #[sails_rs::sails_type(crate = sails_rs)]
+    #[derive(PartialEq, Clone, Debug)]
+    pub struct MandateRecord {
+        /// The most a single payment can move.
+        pub per_payment_cap: u128,
+        /// Budget per period.
+        pub period_cap: u128,
+        /// Period length in blocks. Rolls over lazily on the next payment.
+        pub period_blocks: u32,
+        /// Block number after which the agent key stops working.
+        pub expires_at: u32,
+        /// Whitelisted payee accounts or program ids, at most [`MAX_PAYEES`].
+        pub payees: Vec<ActorId>,
+        /// Block the current period started at.
+        pub period_start: u32,
+        /// Amount spent in the current period.
+        pub spent_in_period: u128,
+    }
+    /// A mandate as seen by a client: its terms plus how much is left now.
+    #[sails_rs::sails_type(crate = sails_rs)]
+    #[derive(PartialEq, Clone, Debug)]
+    pub struct MandateStatus {
+        pub mandate: MandateRecord,
+        /// What the agent can still spend in the current period, taking a
+        /// rollover into account, ignoring the vault balance.
+        pub remaining_in_period: u128,
+        /// Block at which the current period ends.
+        pub period_ends_at: u32,
+        pub expired: bool,
+    }
+    /// Mandate fields the owner chooses when granting.
+    #[sails_rs::sails_type(crate = sails_rs)]
+    #[derive(PartialEq, Clone, Debug)]
+    pub struct MandateTerms {
+        pub per_payment_cap: u128,
+        pub period_cap: u128,
+        pub period_blocks: u32,
+        pub expires_at: u32,
+        pub payees: Vec<ActorId>,
+    }
+    /// Business errors returned to callers. Every rejected call reverts all
+    /// state changes it made.
+    #[sails_rs::sails_type(crate = sails_rs)]
+    #[derive(PartialEq, Clone, Debug)]
+    pub enum RailError {
+        /// The program is paused: new deposits and payments are refused.
+        Paused,
+        /// No vault with this id.
+        VaultNotFound,
+        /// Caller is not the owner of this vault.
+        NotVaultOwner,
+        /// A deposit or create call carried no value.
+        ZeroAmount,
+        /// The deposit would take the vault above the beta per-vault cap.
+        VaultCapExceeded,
+        /// The vault's free balance does not cover the amount.
+        InsufficientBalance,
+        /// A value transfer must be zero or at least the existential deposit.
+        BelowExistentialDeposit,
+        /// Caller is not the admin, or the admin role was renounced.
+        NotAdmin,
+        /// The runtime refused to send the value.
+        TransferFailed,
+        /// No mandate for this agent on this vault.
+        MandateNotFound,
+        /// The mandate's `expires_at` block has passed.
+        MandateExpired,
+        /// The mandate is malformed (zero caps, zero period, expiry in the past,
+        /// per-payment cap above period cap, or too many payees).
+        InvalidMandate,
+        /// The payee is not on the mandate's whitelist.
+        PayeeNotAllowed,
+        /// The amount is above the mandate's per-payment cap.
+        PerPaymentCapExceeded,
+        /// The amount does not fit in what is left of the period budget.
+        PeriodBudgetExceeded,
+        /// This `call_ref` was already used on this vault.
+        DuplicateCallRef,
+        /// The caller is the vault owner; owners cannot be agents on their own vault.
+        OwnerCannotBeAgent,
+        /// Value was attached to a call that does not take value.
+        UnexpectedValue,
+        /// Arithmetic overflow.
+        Overflow,
+    }
+
+    pub trait Mandate {
+        type Env: sails_rs::client::GearEnv;
+        /// Every agent with a mandate on `vault_id`.
+        fn agents_of(
+            &self,
+            vault_id: u64,
+        ) -> sails_rs::client::PendingCall<io::AgentsOf, Self::Env>;
+        /// Authorises `agent` to spend from `vault_id` under `terms`. Replaces any
+        /// existing mandate for that agent, resetting its period. Owner only.
+        fn grant(
+            &mut self,
+            vault_id: u64,
+            agent: ActorId,
+            terms: MandateTerms,
+        ) -> sails_rs::client::PendingCall<io::Grant, Self::Env>;
+        /// The mandate for `agent` on `vault_id`, with its live remaining budget.
+        fn mandate(
+            &self,
+            vault_id: u64,
+            agent: ActorId,
+        ) -> sails_rs::client::PendingCall<io::Mandate, Self::Env>;
+        /// Every vault `agent` holds a mandate on.
+        fn mandates_of(
+            &self,
+            agent: ActorId,
+        ) -> sails_rs::client::PendingCall<io::MandatesOf, Self::Env>;
+        /// Ends `agent`'s access to `vault_id` immediately. Owner only. Never
+        /// pausable.
+        fn revoke(
+            &mut self,
+            vault_id: u64,
+            agent: ActorId,
+        ) -> sails_rs::client::PendingCall<io::Revoke, Self::Env>;
+    }
+
+    pub struct MandateImpl;
+
+    impl sails_rs::client::Identifiable for MandateImpl {
+        const INTERFACE_ID: sails_rs::InterfaceId =
+            sails_rs::InterfaceId::from_bytes_8([1, 103, 10, 97, 4, 128, 50, 247]);
+    }
+
+    impl<E: sails_rs::client::GearEnv> Mandate for sails_rs::client::Service<MandateImpl, E> {
+        type Env = E;
+        fn agents_of(
+            &self,
+            vault_id: u64,
+        ) -> sails_rs::client::PendingCall<io::AgentsOf, Self::Env> {
+            self.pending_call((vault_id,))
+        }
+        fn grant(
+            &mut self,
+            vault_id: u64,
+            agent: ActorId,
+            terms: MandateTerms,
+        ) -> sails_rs::client::PendingCall<io::Grant, Self::Env> {
+            self.pending_call((vault_id, agent, terms))
+        }
+        fn mandate(
+            &self,
+            vault_id: u64,
+            agent: ActorId,
+        ) -> sails_rs::client::PendingCall<io::Mandate, Self::Env> {
+            self.pending_call((vault_id, agent))
+        }
+        fn mandates_of(
+            &self,
+            agent: ActorId,
+        ) -> sails_rs::client::PendingCall<io::MandatesOf, Self::Env> {
+            self.pending_call((agent,))
+        }
+        fn revoke(
+            &mut self,
+            vault_id: u64,
+            agent: ActorId,
+        ) -> sails_rs::client::PendingCall<io::Revoke, Self::Env> {
+            self.pending_call((vault_id, agent))
+        }
+    }
+
+    pub mod io {
+        use super::*;
+        sails_rs::io_struct_impl!(AgentsOf (vault_id: u64) -> Vec<ActorId>, 0, <super::MandateImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(Grant (vault_id: u64, agent: ActorId, terms: super::MandateTerms) -> () | super::RailError, 1, <super::MandateImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(Mandate (vault_id: u64, agent: ActorId) -> super::Option<super::MandateStatus, >, 2, <super::MandateImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(MandatesOf (agent: ActorId) -> Vec<u64>, 3, <super::MandateImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(Revoke (vault_id: u64, agent: ActorId) -> () | super::RailError, 4, <super::MandateImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub mod events {
+        use super::*;
+        #[sails_rs::sails_type(crate = sails_rs)]
+        #[derive(PartialEq, Debug)]
+        pub enum MandateEvents {
+            #[codec(index = 0)]
+            Granted {
+                vault_id: u64,
+                agent: ActorId,
+                terms: MandateTerms,
+            },
+            #[codec(index = 1)]
+            Revoked { vault_id: u64, agent: ActorId },
+        }
+
+        impl MandateEvents {
+            pub fn entry_id(&self) -> u16 {
+                match self {
+                    Self::Granted { .. } => 0,
+                    Self::Revoked { .. } => 1,
+                }
+            }
+        }
+
+        impl sails_rs::client::Event for MandateEvents {
+            fn decode_event(
+                route: &sails_rs::client::RouteIdx,
+                payload: impl AsRef<[u8]>,
+            ) -> Result<Self, sails_rs::scale_codec::Error> {
+                sails_rs::client::decode_event_v2::<Self>(route.0, payload)
+            }
+        }
+
+        impl sails_rs::client::Identifiable for MandateEvents {
+            const INTERFACE_ID: sails_rs::InterfaceId =
+                <MandateImpl as sails_rs::client::Identifiable>::INTERFACE_ID;
+        }
+
+        impl sails_rs::client::ServiceWithEvents for MandateImpl {
+            type Event = MandateEvents;
         }
     }
 }

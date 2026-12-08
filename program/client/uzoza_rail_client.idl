@@ -94,6 +94,117 @@ service Vault@0xd6b52e66b0cacf1a {
     }
 }
 
+service Mandate@0x01670a61048032f7 {
+    events {
+        Granted {
+            vault_id: u64,
+            agent: ActorId,
+            terms: MandateTerms,
+        },
+        Revoked {
+            vault_id: u64,
+            agent: ActorId,
+        },
+    }
+    functions {
+        /// Every agent with a mandate on `vault_id`.
+        @query
+        AgentsOf(vault_id: u64) -> [ActorId];
+        /// Authorises `agent` to spend from `vault_id` under `terms`. Replaces any
+        /// existing mandate for that agent, resetting its period. Owner only.
+        Grant(vault_id: u64, agent: ActorId, terms: MandateTerms) throws RailError;
+        /// The mandate for `agent` on `vault_id`, with its live remaining budget.
+        @query
+        Mandate(vault_id: u64, agent: ActorId) -> Option<MandateStatus>;
+        /// Every vault `agent` holds a mandate on.
+        @query
+        MandatesOf(agent: ActorId) -> [u64];
+        /// Ends `agent`'s access to `vault_id` immediately. Owner only. Never
+        /// pausable.
+        Revoke(vault_id: u64, agent: ActorId) throws RailError;
+    }
+    types {
+        /// What an agent key may spend from one vault.
+        struct MandateRecord {
+            /// The most a single payment can move.
+            per_payment_cap: u128,
+            /// Budget per period.
+            period_cap: u128,
+            /// Period length in blocks. Rolls over lazily on the next payment.
+            period_blocks: u32,
+            /// Block number after which the agent key stops working.
+            expires_at: u32,
+            /// Whitelisted payee accounts or program ids, at most [`MAX_PAYEES`].
+            payees: [ActorId],
+            /// Block the current period started at.
+            period_start: u32,
+            /// Amount spent in the current period.
+            spent_in_period: u128,
+        }
+        /// A mandate as seen by a client: its terms plus how much is left now.
+        struct MandateStatus {
+            mandate: MandateRecord,
+            /// What the agent can still spend in the current period, taking a
+            /// rollover into account, ignoring the vault balance.
+            remaining_in_period: u128,
+            /// Block at which the current period ends.
+            period_ends_at: u32,
+            expired: bool,
+        }
+        /// Mandate fields the owner chooses when granting.
+        struct MandateTerms {
+            per_payment_cap: u128,
+            period_cap: u128,
+            period_blocks: u32,
+            expires_at: u32,
+            payees: [ActorId],
+        }
+        /// Business errors returned to callers. Every rejected call reverts all
+        /// state changes it made.
+        enum RailError {
+            /// The program is paused: new deposits and payments are refused.
+            Paused,
+            /// No vault with this id.
+            VaultNotFound,
+            /// Caller is not the owner of this vault.
+            NotVaultOwner,
+            /// A deposit or create call carried no value.
+            ZeroAmount,
+            /// The deposit would take the vault above the beta per-vault cap.
+            VaultCapExceeded,
+            /// The vault's free balance does not cover the amount.
+            InsufficientBalance,
+            /// A value transfer must be zero or at least the existential deposit.
+            BelowExistentialDeposit,
+            /// Caller is not the admin, or the admin role was renounced.
+            NotAdmin,
+            /// The runtime refused to send the value.
+            TransferFailed,
+            /// No mandate for this agent on this vault.
+            MandateNotFound,
+            /// The mandate's `expires_at` block has passed.
+            MandateExpired,
+            /// The mandate is malformed (zero caps, zero period, expiry in the past,
+            /// per-payment cap above period cap, or too many payees).
+            InvalidMandate,
+            /// The payee is not on the mandate's whitelist.
+            PayeeNotAllowed,
+            /// The amount is above the mandate's per-payment cap.
+            PerPaymentCapExceeded,
+            /// The amount does not fit in what is left of the period budget.
+            PeriodBudgetExceeded,
+            /// This `call_ref` was already used on this vault.
+            DuplicateCallRef,
+            /// The caller is the vault owner; owners cannot be agents on their own vault.
+            OwnerCannotBeAgent,
+            /// Value was attached to a call that does not take value.
+            UnexpectedValue,
+            /// Arithmetic overflow.
+            Overflow,
+        }
+    }
+}
+
 service Admin@0x2b85e9263c66c8a4 {
     events {
         Paused {
@@ -182,6 +293,7 @@ program UzozaRailClient {
     }
     services {
         Vault@0xd6b52e66b0cacf1a,
+        Mandate@0x01670a61048032f7,
         Admin@0x2b85e9263c66c8a4,
     }
 }

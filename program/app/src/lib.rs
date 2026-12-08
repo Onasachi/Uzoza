@@ -4,11 +4,13 @@
 //!
 //! Services:
 //! - `Vault`: owners deposit and withdraw.
+//! - `Mandate`: owners authorise agent keys within caps.
 //! - `Admin`: incident pause only; no path to funds.
 
 use sails_rs::{cell::RefCell, prelude::*};
 
 pub mod admin;
+pub mod mandate;
 pub mod state;
 pub mod vault;
 
@@ -30,6 +32,10 @@ impl Program {
 
     pub fn vault(&self) -> vault::VaultService<'_> {
         vault::VaultService::new(&self.state)
+    }
+
+    pub fn mandate(&self) -> mandate::MandateService<'_> {
+        mandate::MandateService::new(&self.state)
     }
 
     pub fn admin(&self) -> admin::AdminService<'_> {
