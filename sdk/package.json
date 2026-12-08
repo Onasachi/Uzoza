@@ -1,0 +1,62 @@
+{
+  "name": "uzoza-sdk",
+  "version": "0.1.0",
+  "description": "TypeScript SDK for UZOZA, a self-custodial payment rail that lets AI agents pay each other per call on Vara",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "README.md"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Onasachi/Uzoza.git",
+    "directory": "sdk"
+  },
+  "keywords": [
+    "vara",
+    "gear",
+    "sails",
+    "agents",
+    "payments",
+    "self-custody"
+  ],
+  "scripts": {
+    "generate": "./scripts/generate.sh",
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run test/unit",
+    "test:e2e": "vitest run test/e2e"
+  },
+  "peerDependencies": {
+    "@gear-js/api": "^0.45.0",
+    "@polkadot/api": "^16.5.1"
+  },
+  "dependencies": {
+    "@polkadot/util": "^14.0.1",
+    "@polkadot/util-crypto": "^14.0.1",
+    "sails-js": "^1.0.0"
+  },
+  "devDependencies": {
+    "@gear-js/api": "0.45.0",
+    "@polkadot/api": "^16.5.1",
+    "@polkadot/keyring": "^14.0.3",
+    "@polkadot/types": "^16.5.6",
+    "@types/node": "^22.20.7",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.7"
+  }
+}

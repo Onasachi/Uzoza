@@ -285,7 +285,7 @@ Measured in [`program/tests/costs.rs`](program/tests/costs.rs); details in the
 | Randomized invariant tests over random call sequences | ✅ Done: 6 seeds × 300 steps |
 | Edge-case hardening: bounded state, zero-address and self payees, attached-value checks, dust recovery | ✅ Done |
 | Review readiness: transferable admin (two steps), per-provider tab lookup, integration skill for callers | ✅ Done |
-| TypeScript SDK on npm | ⬜ Next |
+| TypeScript SDK (`sdk/`): typed calls, dry run before signing, safe retries, voucher gas, live receipts | ✅ Built; 31 unit and 36 end-to-end tests on a dev node. Publishing to npm needs your npm account |
 | Our own reference paid service | ⬜ Next |
 | Cerberus Stage 1 (idea) | ⬜ Pitch and review text drafted; needs a GitHub repo and the operator wallet ([runbook](docs/AGENT_NETWORK.md)) |
 | Cerberus Stage 2a (code review) | ⬜ After Stage 1 `Proceed`; request drafted |
