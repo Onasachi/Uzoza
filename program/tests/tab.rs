@@ -18,7 +18,7 @@ const TENTH: u128 = VARA / 10;
 /// Enough gas to open a tab, too little to also reserve `AUTO_CLOSE_GAS`
 /// for the delayed close: such a tab stays open after expiry until someone
 /// closes it.
-const NO_AUTO_CLOSE_GAS: u64 = 12_000_000_000;
+const NO_AUTO_CLOSE_GAS: u64 = 3_000_000_000;
 
 /// A vault with 100 VARA. Returns the context and the vault id.
 async fn setup() -> (Ctx, u64) {

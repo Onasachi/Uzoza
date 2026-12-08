@@ -19,11 +19,13 @@ use sails_rs::{
 };
 
 /// Gas reserved, from the opener's gas, for the delayed message that closes
-/// a tab when it expires.
-pub const AUTO_CLOSE_GAS: u64 = 10_000_000_000;
+/// a tab when it expires. The close and its reply burn about 1.44 billion
+/// gas (measured in `tests/costs.rs`), and waiting costs almost nothing, so
+/// this is about 2x that; the unused part is returned.
+pub const AUTO_CLOSE_GAS: u64 = 3_000_000_000;
 /// Gas the opener must have left beyond `AUTO_CLOSE_GAS` for the rest of the
 /// call; with less, the tab opens without auto-close.
-const AUTO_CLOSE_MARGIN: u64 = 5_000_000_000;
+const AUTO_CLOSE_MARGIN: u64 = 2_000_000_000;
 /// Route index of the Tab service in the program (its position among the
 /// program's services, starting at 1). Covered by the auto-close tests.
 pub const TAB_ROUTE: u8 = 4;

@@ -29,6 +29,7 @@ rules that guarantee it are enforced by the program and covered by tests. See
 - [Where value can move](#where-value-can-move)
 - [Payment flows](#payment-flows)
 - [On-chain program](#on-chain-program)
+- [Costs](#costs)
 - [Milestones](#milestones)
 - [Testing](#testing)
 - [Build and run](#build-and-run)
@@ -253,6 +254,19 @@ send, wait for delivery, then emit `Paid` or credit back and emit `Bounced`.
 Every rejected call returns a typed `RailError`, makes no state change and moves
 no value. The full interface is the generated IDL:
 [`program/client/uzoza_rail_client.idl`](program/client/uzoza_rail_client.idl).
+
+## Costs
+
+Measured in [`program/tests/costs.rs`](program/tests/costs.rs); details in the
+[design notes](docs/DESIGN_NOTES.md#what-it-costs).
+
+| What | VARA |
+| --- | --- |
+| Deploy, one time | ≈ 2.4 |
+| Most calls | 0.07–0.11 |
+| A payment (`pay`) | ≈ 0.31 |
+| A tab with auto-close (open and close together) | ≈ 0.30 |
+| A draw | ≈ 0.10 |
 
 ## Milestones
 

@@ -562,8 +562,10 @@ pub fn is_valid_counterparty(who: ActorId) -> bool {
 
 /// Gas reserved, from the caller's gas, for the rail to handle the payee's
 /// reply. Without it the reply cannot wake the waiting payment, which then
-/// only resumes on timeout without knowing what happened.
-pub const REPLY_DEPOSIT: u64 = 5_000_000_000;
+/// only resumes on timeout without knowing what happened. Handling the reply
+/// burns about 0.7-0.85 billion gas (measured in `tests/costs.rs`); this is
+/// about 2.4x that, and the unused part is returned to the caller.
+pub const REPLY_DEPOSIT: u64 = 2_000_000_000;
 
 /// Value that came back with the reply to a transfer, by the transfer's
 /// message id. Written by the reply hook, read once by the waiting payment.

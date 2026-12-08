@@ -123,3 +123,39 @@ it means deploying a new program, just as the plan specifies.
 
 The data types are `VaultInfo` and `MandateRecord`, because a type with the
 same name as a service (`Vault`, `Mandate`) clashes in the generated client.
+
+## What it costs
+
+Measured on 2026-12-08. The deploy cost was priced against Vara mainnet without
+submitting. Per-call costs come from gtest, which prices gas like mainnet (100
+value units per gas unit). Rerun them with
+`cargo test --release --test costs -- --ignored --nocapture`.
+
+| What | Cost |
+| --- | --- |
+| Deploy, one time: upload fee 2.365 VARA plus constructor gas 0.047 VARA | **≈ 2.4 VARA** |
+| Floor for any call: loading the program and decoding, even when rejected | 0.049 VARA |
+| `create_vault`, `deposit`, `withdraw`, `grant`, `revoke`, `draw`, `close_tab`, `open_tab` without auto-close | 0.07–0.11 VARA |
+| `pay`, `pay_direct`: three runs (send, delivery reply, resume) | 0.30–0.32 VARA |
+| `open_tab` with auto-close, after the close has run | 0.29–0.31 VARA, whatever the tab's length |
+
+**Where the gas goes.** Per call, it goes on memory, not code size. Gear charges
+about 38 million gas for each 16 KB page a call reads, and about 137 million for
+each page it writes back. Code costs 368 gas per byte to load: about 0.006 VARA
+per call for our 163 KB. Shrinking the code would save little per call, and only
+about 0.7 VARA once at deploy.
+
+**Gas held, then returned.** Before a call runs, the caller must have enough
+balance (or voucher) to cover these reservations:
+
+| Reservation | Gas | VARA | Measured use |
+| --- | --- | --- | --- |
+| `REPLY_DEPOSIT` | 2 billion | 0.2 | 0.7–0.85 billion |
+| `AUTO_CLOSE_GAS` | 3 billion | 0.3 | about 1.44 billion |
+
+Both were cut from 5 and 10 billion. Waiting for a delayed close costs almost
+nothing per block.
+
+**Cheaper per-call pricing with tabs.** A `draw` costs the provider about 0.1
+VARA in gas, so for per-call prices below that, draw once per batch of calls
+rather than once per call.
