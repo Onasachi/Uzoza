@@ -48,6 +48,10 @@ export const RAIL_ERRORS = {
   NotPendingAdmin: 'The caller is not the proposed admin.',
   InvalidAdmin: 'The proposed admin is the zero address, the rail itself, or the current admin.',
   CapNotRaised: 'The new deposit cap is not above the current one. The cap can only go up.',
+  WrongAsset: 'The call is for a different asset than the vault holds (a VARA call on a token vault, or the reverse).',
+  TokenNotAllowed: "The token is not in the rail's registry.",
+  TokenAlreadyAdded: 'The token is already in the registry.',
+  TooManyTokens: 'The registry already holds the maximum number of tokens.',
 } as const;
 
 export type RailErrorCode = keyof typeof RAIL_ERRORS;

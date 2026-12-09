@@ -9,7 +9,10 @@ agent pay another per call on Vara.
 - **Errors before fees.** Every transaction is dry-run first. If the rail
   would refuse it, you get a typed `UzozaError` (such as
   `InsufficientBalance`) and nothing is signed or paid.
-- **Exact amounts.** Every amount is a `bigint` in the smallest unit.
+- **VARA or stablecoins.** Each vault holds one asset: VARA, or a bridged
+  stablecoin (WUSDT, WUSDC). Stablecoin payments have no 1-VARA minimum, so
+  a call can cost $0.000001.
+- **Exact amounts.** Every amount is a `bigint` in the asset's smallest unit.
 
 ```bash
 npm install uzoza-sdk @gear-js/api @polkadot/api
@@ -74,6 +77,7 @@ const receipt = await rail.verifyPayment({
   vaultId,
   callRef: ref,
   payee: myAddress,
+  asset: 'VARA', // the asset you price in; a payment in another asset never passes
   minAmount: parseVara('0.5'),
 });
 if (!receipt) return res.status(402).send('Payment required');
@@ -102,6 +106,38 @@ await rail.closeTab(agent, tabId);
 
 The provider is paid in the reply once 1 VARA is due; anything smaller left
 when the tab closes becomes credits it collects with `claimCredits`.
+
+### Stablecoins (WUSDT, WUSDC)
+
+```ts
+import { TOKENS, parseUnits } from 'uzoza-sdk';
+const { address: WUSDT, decimals } = TOKENS.mainnet.WUSDT; // 6 decimals
+
+// The user's wallet signs: create the vault, approve the rail, deposit.
+const { vaultId, deposit } = await rail.openTokenVault(user, WUSDT, parseUnits('5', decimals));
+
+// Mandates, payments and tabs work as for VARA, in the token's units.
+await rail.pay(agent, { vaultId, payee, amount: parseUnits('0.001', decimals), callRef: ref });
+
+// The provider checks the asset it prices in.
+await rail.verifyPayment({ vaultId, callRef: ref, payee, asset: WUSDT, minAmount: 1_000n });
+
+// Token tab draws land in the provider's credits at once; it claims any time.
+await rail.claimTokenCredits(provider, WUSDT);
+
+await rail.withdrawToken(user, vaultId, parseUnits('1', decimals));
+await rail.closeTokenVault(user, vaultId);
+```
+
+Token moves report an outcome instead of failing. `failed` means the token
+refused (for example, its bridge admin paused it), so nothing moved and the
+vault is unchanged. `pending` means the token has not answered yet; the rail
+settles it the moment it does.
+
+A stablecoin vault is only as safe as the bridged token. Its admin, the Vara
+bridge, can pause it, burn from any account, and set approvals for any
+account. UZOZA's rules cover everything the rail controls; they cannot
+override the token's own admin.
 
 ### The user stays in control
 
@@ -184,15 +220,16 @@ later. `details` carries `txHash`, `blockHash` and `msgId` when known.
 | Who | Method |
 | --- | --- |
 | Owner | `createVault`, `deposit`, `withdraw`, `closeVault`, `grant`, `revoke` |
+| Owner, tokens | `openTokenVault`, `createTokenVault`, `depositToken`, `withdrawToken`, `closeTokenVault`, `approveToken` |
 | Agent | `pay`, `payOnce`, `openTab`, `closeTab` |
-| Anyone | `payDirect` (pays from the signer's own balance, no vault) |
-| Provider | `verifyPayment`, `verifyDirectPayment`, `onReceipt`, `draw`, `closeTab`, `claimCredits` |
+| Anyone | `payDirect`, `payDirectToken` (pay from the signer's own balance, no vault) |
+| Provider | `verifyPayment`, `verifyDirectPayment`, `onReceipt`, `draw`, `closeTab`, `claimCredits`, `claimTokenCredits` |
 | Setup | `Uzoza.connect`, `verifyProgram`, `disconnect` |
-| Queries (free) | `vault`, `vaultsOf`, `mandate`, `mandatesOf`, `agentsOf`, `receiptFor`, `directReceiptFor`, `recentReceipts`, `tab`, `tabsOf`, `tabsOfProvider`, `creditsOf`, `config`, `totalOwed`, `blockNumber` |
-| Admin | `admin.pause`, `admin.unpause`, `admin.raiseVaultCap`, `admin.proposeAdmin`, `admin.acceptAdmin`, `admin.renounce` |
+| Queries (free) | `tokenBalance`, `tokenAllowance`, `vault`, `vaultsOf`, `mandate`, `mandatesOf`, `agentsOf`, `receiptFor`, `directReceiptFor`, `recentReceipts`, `tab`, `tabsOf`, `tabsOfProvider`, `creditsOf`, `config`, `totalOwed`, `blockNumber` |
+| Admin | `admin.pause`, `admin.unpause`, `admin.raiseVaultCap`, `admin.addToken`, `admin.raiseTokenCap`, `admin.proposeAdmin`, `admin.acceptAdmin`, `admin.renounce` |
 
-Helpers: `VARA`, `parseVara`, `formatVara`, `callRef`, `randomCallRef`,
-`toActorId`, `sameActor`.
+Helpers: `VARA`, `parseVara`, `formatVara`, `parseUnits`, `formatUnits`,
+`TOKENS`, `callRef`, `randomCallRef`, `toActorId`, `sameActor`.
 
 ## Development
 

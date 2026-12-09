@@ -1,15 +1,25 @@
 import type { Hex } from './address.js';
 
-/** One owner's pot of VARA. Amounts are in the smallest unit (see `VARA`). */
+/**
+ * What a vault holds: `'VARA'`, or a registered token's program id (for
+ * example `TOKENS.mainnet.WUSDT`). Every amount on a vault, its mandates,
+ * tabs and receipts is in this asset's smallest unit.
+ */
+export type Asset = 'VARA' | Hex;
+
+/** One owner's pot of one asset. Amounts are in the asset's smallest unit. */
 export interface Vault {
   id: number;
   owner: Hex;
+  asset: Asset;
   /** Free balance agents can spend. */
   balance: bigint;
   /** Set aside for open tabs. */
   reserved: bigint;
   /** Sent to payees, waiting for their reply. */
   inFlight: bigint;
+  /** Token deposits requested but not yet confirmed by the token. */
+  pendingIn: bigint;
 }
 
 /** The limits an owner gives an agent key. Amounts in the smallest unit. */
@@ -48,6 +58,8 @@ export type ReceiptKind = 'Pay' | 'Direct' | 'Draw';
 export interface Receipt {
   id: bigint;
   kind: ReceiptKind;
+  /** What was paid. Check it as well as the amount. */
+  asset: Asset;
   /** `null` for `payDirect`. */
   vaultId: number | null;
   /** Set for tab draws. */
@@ -66,11 +78,17 @@ export interface Receipt {
  */
 export type PayOutcome =
   | { status: 'paid'; receipt: Receipt }
-  | { status: 'bounced'; amount: bigint };
+  | { status: 'bounced'; amount: bigint }
+  /**
+   * The reply has not arrived yet. The rail settles the payment the moment
+   * it does (check `receiptFor` later); the `callRef` stays used until then.
+   */
+  | { status: 'pending' };
 
 export interface Tab {
   id: number;
   vaultId: number;
+  asset: Asset;
   opener: Hex;
   provider: Hex;
   limit: bigint;
@@ -84,9 +102,11 @@ export interface Tab {
 
 export interface DrawOutcome {
   receipt: Receipt;
-  /** Paid out to the provider in this reply. */
+  /** VARA: paid out to the provider in this reply. */
   paidOut: bigint;
-  /** Drawn but not yet paid out (below 1 VARA so far). */
+  /** Tokens: added to the provider's token credits by this draw. */
+  credited: bigint;
+  /** VARA: drawn but not yet paid out (below 1 VARA so far). */
   unsettled: bigint;
   /** What is left of the tab's limit. */
   remaining: bigint;
@@ -95,6 +115,7 @@ export interface DrawOutcome {
 export interface TabSettlement {
   tabId: number;
   vaultId: number;
+  asset: Asset;
   provider: Hex;
   drawn: bigint;
   returnedToVault: bigint;
@@ -106,7 +127,10 @@ export interface RailConfig {
   admin: Hex | null;
   pendingAdmin: Hex | null;
   paused: boolean;
+  /** Per-vault cap for VARA vaults. */
   vaultCap: bigint;
+  /** Accepted tokens and their per-vault caps. */
+  tokens: { token: Hex; vaultCap: bigint }[];
   maxPayees: number;
   maxVaultsPerOwner: number;
   maxAgentsPerVault: number;
@@ -114,6 +138,23 @@ export interface RailConfig {
   maxOpenTabsPerVault: number;
   receiptRetentionBlocks: number;
 }
+
+/** What a token deposit or withdrawal did. `failed`: the token refused; nothing moved. */
+export type TokenMove =
+  | { status: 'done' | 'failed'; balance: bigint }
+  /** The token has not answered yet; the rail settles it when it does. */
+  | { status: 'pending' };
+
+/** What `closeTokenVault` did. */
+export type TokenClose =
+  | { status: 'closed'; returned: bigint }
+  /** The balance was sent but a deposit arrived meanwhile; the vault stays open. */
+  | { status: 'emptied'; returned: bigint }
+  | { status: 'failed'; balance: bigint }
+  | { status: 'pending' };
+
+/** What `claimTokenCredits` did. `failed`: the token refused; the credits remain. */
+export type ClaimOutcome = { status: 'claimed' | 'failed'; amount: bigint } | { status: 'pending' };
 
 /** Where a sent transaction landed. */
 export interface TxInfo {
@@ -146,8 +187,51 @@ export function variant(v: Json): [string, Json] {
   return [key.toLowerCase(), v[key]];
 }
 
+/** Reads the program's `Asset` enum. */
+export function toAsset(v: Json): Asset {
+  const [key, inner] = variant(v);
+  if (key === 'vara') return 'VARA';
+  if (key === 'token') return hex(inner);
+  throw new Error(`Unknown Asset: ${JSON.stringify(v)}`);
+}
+
+/** Writes an `Asset` in the shape the generated client encodes. */
+export function fromAsset(a: Asset): { Vara: null } | { Token: Hex } {
+  return a === 'VARA' ? { Vara: null } : { Token: a };
+}
+
 export function toVault(id: Json, v: Json): Vault {
-  return { id: num(id), owner: hex(v.owner), balance: big(v.balance), reserved: big(v.reserved), inFlight: big(v.in_flight) };
+  return {
+    id: num(id),
+    owner: hex(v.owner),
+    asset: toAsset(v.asset),
+    balance: big(v.balance),
+    reserved: big(v.reserved),
+    inFlight: big(v.in_flight),
+    pendingIn: big(v.pending_in),
+  };
+}
+
+export function toTokenMove(v: Json): TokenMove {
+  const [key, inner] = variant(v);
+  if (key === 'pending') return { status: 'pending' };
+  if (key !== 'done' && key !== 'failed') throw new Error(`Unknown TokenMove: ${JSON.stringify(v)}`);
+  return { status: key, balance: big(inner.balance) };
+}
+
+export function toTokenClose(v: Json): TokenClose {
+  const [key, inner] = variant(v);
+  if (key === 'closed' || key === 'emptied') return { status: key, returned: big(inner.returned) };
+  if (key === 'failed') return { status: 'failed', balance: big(inner.balance) };
+  if (key === 'pending') return { status: 'pending' };
+  throw new Error(`Unknown TokenClose: ${JSON.stringify(v)}`);
+}
+
+export function toClaimOutcome(v: Json): ClaimOutcome {
+  const [key, inner] = variant(v);
+  if (key === 'pending') return { status: 'pending' };
+  if (key !== 'claimed' && key !== 'failed') throw new Error(`Unknown ClaimOutcome: ${JSON.stringify(v)}`);
+  return { status: key, amount: big(inner.amount) };
 }
 
 export function toReceipt(r: Json): Receipt {
@@ -155,6 +239,7 @@ export function toReceipt(r: Json): Receipt {
   return {
     id: big(r.id),
     kind: (kind.charAt(0).toUpperCase() + kind.slice(1)) as ReceiptKind,
+    asset: toAsset(r.asset),
     vaultId: opt(r.vault_id, num),
     tabId: opt(r.tab_id, num),
     agent: hex(r.agent),
@@ -169,6 +254,7 @@ export function toPayOutcome(v: Json): PayOutcome {
   const [key, inner] = variant(v);
   if (key === 'paid') return { status: 'paid', receipt: toReceipt(Array.isArray(inner) ? inner[0] : inner) };
   if (key === 'bounced') return { status: 'bounced', amount: big(inner.amount ?? inner) };
+  if (key === 'pending') return { status: 'pending' };
   throw new Error(`Unknown PayOutcome: ${JSON.stringify(v)}`);
 }
 
@@ -199,6 +285,7 @@ export function toTab(id: Json, t: Json): Tab {
   return {
     id: num(id),
     vaultId: num(t.vault_id),
+    asset: toAsset(t.asset),
     opener: hex(t.opener),
     provider: hex(t.provider),
     limit: big(t.limit),
@@ -212,13 +299,20 @@ export function toTab(id: Json, t: Json): Tab {
 }
 
 export function toDrawOutcome(d: Json): DrawOutcome {
-  return { receipt: toReceipt(d.receipt), paidOut: big(d.paid_out), unsettled: big(d.unsettled), remaining: big(d.remaining) };
+  return {
+    receipt: toReceipt(d.receipt),
+    paidOut: big(d.paid_out),
+    credited: big(d.credited),
+    unsettled: big(d.unsettled),
+    remaining: big(d.remaining),
+  };
 }
 
 export function toSettlement(s: Json): TabSettlement {
   return {
     tabId: num(s.tab_id),
     vaultId: num(s.vault_id),
+    asset: toAsset(s.asset),
     provider: hex(s.provider),
     drawn: big(s.drawn),
     returnedToVault: big(s.returned_to_vault),
@@ -233,6 +327,7 @@ export function toConfig(c: Json): RailConfig {
     pendingAdmin: opt(c.pending_admin, hex),
     paused: Boolean(c.paused),
     vaultCap: big(c.vault_cap),
+    tokens: (c.tokens as Json[]).map((t) => ({ token: hex(t.token), vaultCap: big(t.vault_cap) })),
     maxPayees: num(c.max_payees),
     maxVaultsPerOwner: num(c.max_vaults_per_owner),
     maxAgentsPerVault: num(c.max_agents_per_vault),

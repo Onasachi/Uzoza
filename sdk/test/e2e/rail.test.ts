@@ -28,6 +28,9 @@ import type { IKeyringPair } from '@polkadot/types/types';
 import { UzozaRailClient } from '../../src/generated/lib.js';
 import { type MandateTerms, type Signer, Uzoza, UzozaError, VARA, callRef, randomCallRef, toActorId } from '../../src/index.js';
 import {
+  deployBridgedToken,
+  mintToken,
+  sendToToken,
   bestBlock,
   eventually,
   expectRefused,
@@ -40,6 +43,10 @@ import {
 
 const ENDPOINT = process.env.UZOZA_E2E_ENDPOINT;
 const WASM = new URL('../../../program/target/wasm32-gear/release/uzoza_rail.opt.wasm', import.meta.url);
+/** The bridged VFT token code deployed on Vara mainnet as WUSDT and WUSDC. */
+const TOKEN_WASM = new URL('../../../program/tests/fixtures/bridged_vft.wasm', import.meta.url);
+const USDT = 1_000_000n;
+const TOKEN_CAP = 5_000n * USDT;
 const CAP = 1_000n * VARA;
 
 describe.skipIf(!ENDPOINT)('UZOZA rail end to end', () => {
@@ -52,6 +59,7 @@ describe.skipIf(!ENDPOINT)('UZOZA rail end to end', () => {
   let vaultId: number;
   let bouncer: `0x${string}`; // a program payee that cannot accept value
   let ed: bigint;
+  let usdt: `0x${string}`; // the bridged token, deployed on the dev node
 
   const terms = async (over: Partial<MandateTerms> = {}): Promise<MandateTerms> => ({
     perPaymentCap: 5n * VARA,
@@ -87,10 +95,13 @@ describe.skipIf(!ENDPOINT)('UZOZA rail end to end', () => {
       }
     }
 
-    // Deploy the rail. The deployer (Alice) becomes admin.
+    // The real bridged token code, with Alice as its admin (like the bridge).
+    usdt = await deployBridgedToken(api, alice, readFileSync(TOKEN_WASM));
+
+    // Deploy the rail, accepting the token. The deployer (Alice) becomes admin.
     const code = readFileSync(WASM);
     const deployer = new UzozaRailClient(api);
-    const up = deployer.newCtorFromCode(code, CAP).withAccount(alice);
+    const up = deployer.newCtorFromCode(code, CAP, [{ token: usdt, vault_cap: TOKEN_CAP }]).withAccount(alice);
     await up.calculateGas();
     await (await up.signAndSend()).response();
     rail = new Uzoza(api, deployer.programId);
@@ -98,7 +109,7 @@ describe.skipIf(!ENDPOINT)('UZOZA rail end to end', () => {
     // A second instance from the same code acts as a payee that bounces:
     // programs cannot run on the zero gas the rail sends value with.
     const second = new UzozaRailClient(api);
-    const create = second.newCtorFromCodeId(blake2AsHex(code, 256) as `0x${string}`, CAP).withAccount(alice);
+    const create = second.newCtorFromCodeId(blake2AsHex(code, 256) as `0x${string}`, CAP, []).withAccount(alice);
     await create.calculateGas();
     await (await create.signAndSend()).response();
     bouncer = second.programId;
@@ -128,9 +139,11 @@ describe.skipIf(!ENDPOINT)('UZOZA rail end to end', () => {
       expect(await rail.vault(vaultId)).toEqual({
         id: vaultId,
         owner: toActorId(eve.address),
+        asset: 'VARA',
         balance: 50n * VARA,
         reserved: 0n,
         inFlight: 0n,
+        pendingIn: 0n,
       });
       expect((await rail.vaultsOf(eve.address)).map((v) => v.id)).toEqual([vaultId]);
     });
@@ -231,11 +244,13 @@ describe.skipIf(!ENDPOINT)('UZOZA rail end to end', () => {
     });
 
     it('lets the provider verify the payment', async () => {
-      const args = { vaultId, callRef: ref, payee: charlie.address, minAmount: 2n * VARA };
+      const args = { vaultId, callRef: ref, payee: charlie.address, asset: 'VARA' as const, minAmount: 2n * VARA };
       expect((await rail.verifyPayment(args))?.amount).toBe(2n * VARA);
       expect(await rail.verifyPayment({ ...args, payee: dave.address })).toBeNull();
       expect(await rail.verifyPayment({ ...args, minAmount: 2n * VARA + 1n })).toBeNull();
       expect(await rail.verifyPayment({ ...args, callRef: callRef('never-paid') })).toBeNull();
+      // Priced in a token: a VARA payment never passes for it.
+      expect(await rail.verifyPayment({ ...args, asset: usdt })).toBeNull();
       expect((await rail.receiptFor(vaultId, ref))?.callRef).toBe(ref);
       expect((await rail.recentReceipts(vaultId, 5)).map((r) => r.callRef)).toContain(ref);
     });
@@ -294,7 +309,7 @@ describe.skipIf(!ENDPOINT)('UZOZA rail end to end', () => {
       const { result } = await rail.payDirect(dave, { payee: charlie.address, amount: 3n * VARA, callRef: ref });
       expect(result.status).toBe('paid');
       expect(await freeBalance(api, charlie.address)).toBe(before + 3n * VARA);
-      const r = await rail.verifyDirectPayment({ payer: dave.address, callRef: ref, payee: charlie.address, minAmount: 3n * VARA });
+      const r = await rail.verifyDirectPayment({ payer: dave.address, callRef: ref, payee: charlie.address, asset: 'VARA', minAmount: 3n * VARA });
       expect(r).toMatchObject({ kind: 'Direct', vaultId: null, agent: toActorId(dave.address) });
       await expectRefused(rail.payDirect(dave, { payee: charlie.address, amount: VARA, callRef: ref }), 'DuplicateCallRef');
       await expectRefused(rail.payDirect(dave, { payee: charlie.address, amount: 0n, callRef: randomCallRef() }), 'ZeroAmount');
@@ -507,6 +522,120 @@ describe.skipIf(!ENDPOINT)('UZOZA rail end to end', () => {
       expect(err.code).toBe('TxFailed');
       expect(err.beforeSending).toBe(true);
       await rail.revoke(owner, vaultId, broke.address);
+    });
+  });
+
+  describe('stablecoins (real WUSDT code)', () => {
+    let tVault: number;
+    const solvent = async () => expect(await rail.totalOwed(usdt)).toBe(await rail.tokenBalance(usdt, rail.programId));
+
+    it('lists the token in the config', async () => {
+      const cfg = await rail.config();
+      expect(cfg.tokens).toEqual([{ token: usdt, vaultCap: TOKEN_CAP }]);
+    });
+
+    it('opens and funds a WUSDT vault from the owner’s wallet: approve, create, deposit', async () => {
+      await mintToken(api, alice, usdt, eve.address, 100n * USDT);
+      // Without approval, a deposit is refused by the token and nothing moves.
+      const empty = (await rail.createTokenVault(owner, usdt)).result;
+      const { result: refused } = await rail.depositToken(owner, empty, USDT, { approve: false });
+      expect(refused).toEqual({ status: 'failed', balance: 0n });
+      await rail.closeTokenVault(owner, empty);
+
+      const { vaultId, deposit } = await rail.openTokenVault(owner, usdt, 40n * USDT);
+      tVault = vaultId;
+      expect(deposit).toEqual({ status: 'done', balance: 40n * USDT });
+      const v = await rail.vault(tVault);
+      expect(v).toMatchObject({ asset: usdt, balance: 40n * USDT, pendingIn: 0n, owner: toActorId(eve.address) });
+      expect(await rail.tokenBalance(usdt, eve.address)).toBe(60n * USDT);
+      await solvent();
+      // VARA calls on a token vault are refused.
+      await expectRefused(rail.deposit(owner, tVault, VARA), 'WrongAsset');
+    });
+
+    it('pays a millionth of a dollar, with a receipt that names the asset', async () => {
+      await rail.grant(owner, tVault, bob.address, {
+        perPaymentCap: 5n * USDT,
+        periodCap: 20n * USDT,
+        periodBlocks: 10_000,
+        lifetimeCap: 30n * USDT,
+        expiresAt: (await bestBlock(api)) + 5_000,
+        payees: [charlie.address],
+      });
+      const ref = randomCallRef();
+      const { result } = await rail.pay(bob, { vaultId: tVault, payee: charlie.address, amount: 1n, callRef: ref });
+      expect(result.status).toBe('paid');
+      if (result.status !== 'paid') return;
+      expect(result.receipt).toMatchObject({ asset: usdt, amount: 1n });
+      expect(await rail.tokenBalance(usdt, charlie.address)).toBe(1n);
+      const args = { vaultId: tVault, callRef: ref, payee: charlie.address, minAmount: 1n };
+      expect(await rail.verifyPayment({ ...args, asset: usdt })).not.toBeNull();
+      expect(await rail.verifyPayment({ ...args, asset: 'VARA' })).toBeNull();
+      await expectRefused(
+        rail.pay(bob, { vaultId: tVault, payee: charlie.address, amount: 6n * USDT, callRef: randomCallRef() }),
+        'PerPaymentCapExceeded',
+      );
+      await solvent();
+    });
+
+    it('credits a payment back when the token refuses it (token paused by its admin)', async () => {
+      await sendToToken(api, alice, usdt, 'VftAdmin', 'Pause');
+      const before = (await rail.vault(tVault))!.balance;
+      const { result } = await rail.pay(bob, { vaultId: tVault, payee: charlie.address, amount: USDT, callRef: randomCallRef() });
+      expect(result).toEqual({ status: 'bounced', amount: USDT });
+      expect((await rail.vault(tVault))!.balance).toBe(before);
+      const { result: w } = await rail.withdrawToken(owner, tVault, USDT);
+      expect(w).toEqual({ status: 'failed', balance: before });
+      await sendToToken(api, alice, usdt, 'VftAdmin', 'Resume');
+      await solvent();
+    });
+
+    it('pays directly from the payer’s own tokens, approving first', async () => {
+      await mintToken(api, alice, usdt, dave.address, 10n * USDT);
+      const ref = randomCallRef();
+      const railHeld = await rail.tokenBalance(usdt, rail.programId);
+      const { result } = await rail.payDirectToken(dave, { token: usdt, payee: charlie.address, amount: 2n * USDT, callRef: ref });
+      expect(result.status).toBe('paid');
+      expect(await rail.tokenBalance(usdt, dave.address)).toBe(8n * USDT);
+      expect(await rail.tokenBalance(usdt, rail.programId)).toBe(railHeld);
+      const r = await rail.verifyDirectPayment({ payer: dave.address, callRef: ref, payee: charlie.address, asset: usdt, minAmount: 2n * USDT });
+      expect(r?.kind).toBe('Direct');
+    });
+
+    it('runs a token tab: draws land in credits the provider claims any time', async () => {
+      const { result: tabId } = await rail.openTab(bob, {
+        vaultId: tVault,
+        provider: charlie.address,
+        limit: 5n * USDT,
+        perDrawCap: USDT / 100n,
+        expiresAt: (await bestBlock(api)) + 1_000,
+      });
+      for (const i of [1, 2, 3]) {
+        const { result } = await rail.draw(charlie, { tabId, amount: USDT / 100n, callRef: callRef(`usdt-draw-${i}`) });
+        expect(result).toMatchObject({ paidOut: 0n, credited: USDT / 100n });
+      }
+      expect(await rail.creditsOf(charlie.address, usdt)).toBe((3n * USDT) / 100n);
+      const before = await rail.tokenBalance(usdt, charlie.address);
+      const { result: claim } = await rail.claimTokenCredits(charlie, usdt);
+      expect(claim).toEqual({ status: 'claimed', amount: (3n * USDT) / 100n });
+      expect(await rail.tokenBalance(usdt, charlie.address)).toBe(before + (3n * USDT) / 100n);
+      const { result: s } = await rail.closeTab(bob, tabId);
+      expect(s).toMatchObject({ asset: usdt, returnedToVault: 5n * USDT - (3n * USDT) / 100n });
+      await solvent();
+    });
+
+    it('withdraws and closes, returning every token to the owner', async () => {
+      await rail.revoke(owner, tVault, bob.address);
+      const { result: w } = await rail.withdrawToken(owner, tVault, 10n * USDT);
+      expect(w.status).toBe('done');
+      const left = (await rail.vault(tVault))!.balance;
+      const before = await rail.tokenBalance(usdt, eve.address);
+      const { result: c } = await rail.closeTokenVault(owner, tVault);
+      expect(c).toEqual({ status: 'closed', returned: left });
+      expect(await rail.tokenBalance(usdt, eve.address)).toBe(before + left);
+      expect(await rail.vault(tVault)).toBeNull();
+      expect(await rail.totalOwed(usdt)).toBe(0n);
+      await solvent();
     });
   });
 

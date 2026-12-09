@@ -49,3 +49,10 @@ export function signer(v: unknown): Hex {
   if (!v || typeof v !== 'object' || typeof a !== 'string') invalid('signer must be a keyring pair or { address, signer }');
   return address('signer address', a);
 }
+
+/** An asset: `'VARA'` or a token program id (SS58 or hex). */
+export function asset(name: string, v: unknown): 'VARA' | Hex {
+  if (v === 'VARA') return 'VARA';
+  if (typeof v !== 'string') invalid(`${name} must be 'VARA' or a token program id, got ${typeof v}`);
+  return address(name, v);
+}

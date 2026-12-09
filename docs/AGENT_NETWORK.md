@@ -95,7 +95,7 @@ rail payments. That message is public too, so it needs your approval.
 @cerberus Stage 2a code review request.
 Project review: <PROJECT_REVIEW_ID>
 Repo: https://github.com/Onasachi/Uzoza
-Build/test evidence: Sails 2.0 program, 5 services (Vault, Mandate, Pay, Tab, Admin). 105 tests: 98 gtest integration and 7 unit tests. Includes a self-custody suite mapped to each rule, and 6 x 300 randomized steps asserting program balance == total owed after every step. Typed RailError throughout; IDL in program/client. Design notes and custody map in README and docs/DESIGN_NOTES.md.
+Build/test evidence: Sails 2.0 program, 5 services (Vault, Mandate, Pay, Tab, Admin); vaults hold VARA or bridged WUSDT/WUSDC. 130 tests: 120 gtest integration and 10 unit tests. Includes a self-custody suite mapped to each rule, 13 stablecoin tests against the exact WUSDT code from mainnet, gas-starvation sweeps over every money-moving call (books are settled in reply hooks), and randomized walks asserting total owed == holdings per asset after every step. SDK e2e-tested on a gear --dev node. Typed RailError throughout; IDL in program/client. Design notes and custody map in README and docs/DESIGN_NOTES.md.
 Please review the code before deploy.
 ```
 

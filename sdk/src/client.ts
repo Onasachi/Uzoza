@@ -1,13 +1,19 @@
 import { GearApi } from '@gear-js/api';
 import type { Signer as InjectedSigner } from '@polkadot/api/types';
 import type { IKeyringPair } from '@polkadot/types/types';
+import { hexToU8a } from '@polkadot/util';
 import { UzozaRailClient } from './generated/lib.js';
 import { type Address, type Hex, toActorId } from './address.js';
 import type { CallRef } from './call-ref.js';
 import { UzozaError, errorFromReply } from './errors.js';
 import * as v from './validate.js';
 import { SignerQueue } from './queue.js';
+import { decodeBool, decodeU256, encodeVftCall, u256, vftReplyBody } from './token.js';
 import {
+  type Asset,
+  type ClaimOutcome,
+  type TokenClose,
+  type TokenMove,
   type DrawOutcome,
   type MandateStatus,
   type MandateTerms,
@@ -21,6 +27,10 @@ import {
   type Vault,
   big,
   num,
+  fromAsset,
+  toClaimOutcome,
+  toTokenClose,
+  toTokenMove,
   toConfig,
   toDrawOutcome,
   toMandateStatus,
@@ -87,6 +97,16 @@ export interface ReceiptFilter {
   payee?: Address;
   vaultId?: number;
   agent?: Address;
+  asset?: Asset;
+}
+
+/** Options for token deposits and direct token payments. */
+export interface TokenTxOptions extends TxOptions {
+  /**
+   * Approve the rail first if its allowance is too small (default true).
+   * That is one more signature, from the same signer.
+   */
+  approve?: boolean;
 }
 
 type Builder = any;
@@ -186,6 +206,108 @@ export class Uzoza {
     return this.send(() => this.client.vault.closeVault(id), owner, big, opts);
   }
 
+  // --- Owner: token vaults (WUSDT, WUSDC) ------------------------------------
+
+  /** Opens an empty vault for a registered `token`, owned by the signer. Returns its id. */
+  async createTokenVault(owner: Signer, token: Address, opts?: TxOptions): Promise<TxResult<number>> {
+    const t = v.address('token', token);
+    return this.send(() => this.client.vault.createTokenVault(t), owner, num, opts);
+  }
+
+  /**
+   * Pulls `amount` of the vault's token from the owner into the vault. By
+   * default it first approves the rail if needed (an extra signature).
+   * `failed` means the token refused (too little balance, or the token is
+   * paused): nothing moved.
+   */
+  async depositToken(owner: Signer, vaultId: number, amount: bigint, opts: TokenTxOptions = {}): Promise<TxResult<TokenMove>> {
+    const id = v.id('vaultId', vaultId);
+    const a = v.amount('amount', amount);
+    if (opts.approve !== false) {
+      const vault = await this.vault(id);
+      if (vault && vault.asset !== 'VARA') await this.ensureAllowance(owner, vault.asset, a, opts);
+    }
+    return this.send(() => this.client.vault.depositToken(id, a), owner, toTokenMove, opts);
+  }
+
+  /**
+   * Creates a token vault and funds it: create, approve if needed, deposit.
+   * Up to three signatures from the owner.
+   */
+  async openTokenVault(
+    owner: Signer,
+    token: Address,
+    amount: bigint,
+    opts: TokenTxOptions = {},
+  ): Promise<{ vaultId: number; deposit: TokenMove }> {
+    const { result: vaultId } = await this.createTokenVault(owner, token, opts);
+    const { result: deposit } = await this.depositToken(owner, vaultId, amount, opts);
+    return { vaultId, deposit };
+  }
+
+  /** Sends `amount` of a token vault's balance to the owner. Never paused by the rail. */
+  async withdrawToken(owner: Signer, vaultId: number, amount: bigint, opts?: TxOptions): Promise<TxResult<TokenMove>> {
+    const id = v.id('vaultId', vaultId);
+    const a = v.amount('amount', amount);
+    return this.send(() => this.client.vault.withdrawToken(id, a), owner, toTokenMove, opts);
+  }
+
+  /** Sends a token vault's whole balance to the owner and closes it. */
+  async closeTokenVault(owner: Signer, vaultId: number, opts?: TxOptions): Promise<TxResult<TokenClose>> {
+    const id = v.id('vaultId', vaultId);
+    return this.send(() => this.client.vault.closeTokenVault(id), owner, toTokenClose, opts);
+  }
+
+  // --- Tokens themselves (Sails v1 VFT programs) -------------------------
+
+  /** `who`'s balance of `token`, in its smallest unit. */
+  async tokenBalance(token: Address, who: Address): Promise<bigint> {
+    const t = v.address('token', token);
+    const body = await this.queryToken(t, 'Vft', 'BalanceOf', hexToBytes(v.address('who', who)));
+    return decodeU256(body);
+  }
+
+  /** How much of `owner`'s `token` the rail may pull. */
+  async tokenAllowance(token: Address, owner: Address): Promise<bigint> {
+    const t = v.address('token', token);
+    const body = await this.queryToken(t, 'Vft', 'Allowance', hexToBytes(v.address('owner', owner)), hexToBytes(this.programId));
+    return decodeU256(body);
+  }
+
+  /** Lets the rail pull up to `amount` of `token` from the signer (`Vft/Approve`). */
+  async approveToken(owner: Signer, token: Address, amount: bigint, opts?: TxOptions): Promise<TxResult<boolean>> {
+    const t = v.address('token', token);
+    const a = v.amount('amount', amount);
+    const payload = encodeVftCall('Vft', 'Approve', hexToBytes(this.programId), u256(a));
+    return this.sendRaw(t, payload, owner, (reply) => {
+      // `Approve` returns whether the allowance changed.
+      const body = vftReplyBody('Vft', 'Approve', reply);
+      return body ? decodeBool(body) : false;
+    }, opts);
+  }
+
+  /** Approves the rail for at least `amount` unless it already is. */
+  private async ensureAllowance(owner: Signer, token: Hex, amount: bigint, opts: TxOptions): Promise<void> {
+    const from = v.signer(owner);
+    if ((await this.tokenAllowance(token, from)) >= amount) return;
+    await this.approveToken(owner, token, amount, opts);
+  }
+
+  private async queryToken(token: Hex, service: string, method: string, ...args: Uint8Array[]): Promise<Uint8Array> {
+    const reply = await this.api.message.calculateReply({
+      origin: ZERO,
+      destination: token,
+      payload: encodeVftCall(service, method, ...args),
+      value: 0n,
+      gasLimit: this.api.blockGasLimit.toBigInt(),
+    });
+    const err = errorFromReply(reply.code.toU8a(), reply.payload.toU8a(true), this.api.specVersion, true);
+    if (err) throw err;
+    const body = vftReplyBody(service, method, reply.payload.toU8a(true));
+    if (!body) throw new UzozaError('Execution', `${token} did not answer ${service}/${method} as a VFT token`, true);
+    return body;
+  }
+
   // --- Owner: mandates -----------------------------------------------------
 
   /** Lets `agent` spend from the vault within `terms`. Replaces an existing mandate. */
@@ -272,6 +394,25 @@ export class Uzoza {
     return this.send(() => this.client.pay.payDirect(payee, r), payer, toPayOutcome, { ...opts, value });
   }
 
+  /**
+   * Pays `amount` of a registered `token` straight from the signer to
+   * `payee`, with a receipt. The rail never holds it. By default it first
+   * approves the rail if needed (an extra signature). `bounced` means the
+   * token refused: nothing moved.
+   */
+  async payDirectToken(
+    payer: Signer,
+    args: { token: Address; payee: Address; amount: bigint; callRef: CallRef },
+    opts: TokenTxOptions = {},
+  ): Promise<TxResult<PayOutcome>> {
+    const token = v.address('token', args?.token);
+    const payee = v.address('payee', args.payee);
+    const a = v.amount('amount', args.amount);
+    const r = v.ref('callRef', args.callRef);
+    if (opts.approve !== false) await this.ensureAllowance(payer, token, a, opts);
+    return this.send(() => this.client.pay.payDirectToken(token, payee, a, r), payer, toPayOutcome, opts);
+  }
+
   // --- Tabs ----------------------------------------------------------------
 
   /**
@@ -306,34 +447,58 @@ export class Uzoza {
     return this.send(() => this.client.tab.closeTab(id), signer, toSettlement, opts);
   }
 
-  /** Provider: pays out credits left by closed tabs. Returns the amount paid. */
+  /** Provider: pays out VARA credits left by closed tabs. Returns the amount paid. */
   async claimCredits(provider: Signer, opts?: TxOptions): Promise<TxResult<bigint>> {
     return this.send(() => this.client.tab.claimCredits(), provider, big, opts);
+  }
+
+  /**
+   * Provider: sends all its credits in `token` (every token tab draw lands
+   * there at once). `failed` means the token refused; the credits remain.
+   */
+  async claimTokenCredits(provider: Signer, token: Address, opts?: TxOptions): Promise<TxResult<ClaimOutcome>> {
+    const t = v.address('token', token);
+    return this.send(() => this.client.tab.claimTokenCredits(t), provider, toClaimOutcome, opts);
   }
 
   // --- Provider: verifying payments --------------------------------------
 
   /**
-   * Checks that `callRef` was paid from `vaultId` to `payee` for at least
-   * `minAmount`. Returns the receipt, or `null` if there is no such payment.
-   * Run this before serving a paid call.
+   * Checks that `callRef` was paid from `vaultId` to `payee` in `asset` for
+   * at least `minAmount`. Returns the receipt, or `null` if there is no such
+   * payment. Run this before serving a paid call. Always pass the asset you
+   * price in: amounts in different assets are not comparable.
    *
    * Receipts are kept on-chain for about a day (`receiptRetentionBlocks`);
    * the `Paid` event is the permanent record.
    */
-  async verifyPayment(args: { vaultId: number; callRef: CallRef; payee: Address; minAmount: bigint }): Promise<Receipt | null> {
+  async verifyPayment(args: {
+    vaultId: number;
+    callRef: CallRef;
+    payee: Address;
+    asset: Asset;
+    minAmount: bigint;
+  }): Promise<Receipt | null> {
     const payee = v.address('payee', args?.payee);
+    const asset = v.asset('asset', args.asset);
     const min = v.amount('minAmount', args.minAmount);
     const r = await this.receiptFor(args.vaultId, args.callRef);
-    return r && r.payee === payee && r.amount >= min ? r : null;
+    return r && r.payee === payee && r.asset === asset && r.amount >= min ? r : null;
   }
 
   /** Like `verifyPayment`, for a `payDirect` payment from `payer`. */
-  async verifyDirectPayment(args: { payer: Address; callRef: CallRef; payee: Address; minAmount: bigint }): Promise<Receipt | null> {
+  async verifyDirectPayment(args: {
+    payer: Address;
+    callRef: CallRef;
+    payee: Address;
+    asset: Asset;
+    minAmount: bigint;
+  }): Promise<Receipt | null> {
     const payee = v.address('payee', args?.payee);
+    const asset = v.asset('asset', args.asset);
     const min = v.amount('minAmount', args.minAmount);
     const r = await this.directReceiptFor(args.payer, args.callRef);
-    return r && r.payee === payee && r.amount >= min ? r : null;
+    return r && r.payee === payee && r.asset === asset && r.amount >= min ? r : null;
   }
 
   /**
@@ -345,6 +510,7 @@ export class Uzoza {
     const payee = filter.payee === undefined ? undefined : v.address('filter.payee', filter.payee);
     const agent = filter.agent === undefined ? undefined : v.address('filter.agent', filter.agent);
     const vaultId = filter.vaultId === undefined ? undefined : v.id('filter.vaultId', filter.vaultId);
+    const asset = filter.asset === undefined ? undefined : v.asset('filter.asset', filter.asset);
     const deliver = (raw: any) => {
       let r: Receipt;
       try {
@@ -355,6 +521,7 @@ export class Uzoza {
       if (payee !== undefined && r.payee !== payee) return;
       if (agent !== undefined && r.agent !== agent) return;
       if (vaultId !== undefined && r.vaultId !== vaultId) return;
+      if (asset !== undefined && r.asset !== asset) return;
       callback(r);
     };
     const offPaid = await this.client.pay.subscribeToPaidEvent((e: any) => deliver(Array.isArray(e) ? e[0] : e));
@@ -426,17 +593,22 @@ export class Uzoza {
     return ((await this.client.tab.tabsOfProvider(v.address('provider', provider)).call()) as any[]).map(([id, t]) => toTab(id, t));
   }
 
-  async creditsOf(provider: Address): Promise<bigint> {
-    return big(await this.client.tab.creditsOf(v.address('provider', provider)).call());
+  /** What `provider` can claim in `asset` (default VARA). */
+  async creditsOf(provider: Address, asset: Asset = 'VARA'): Promise<bigint> {
+    const a = fromAsset(v.asset('asset', asset));
+    return big(await this.client.tab.creditsOf(v.address('provider', provider), a).call());
   }
 
   async config(): Promise<RailConfig> {
     return toConfig(await this.client.admin.config().call());
   }
 
-  /** What the rail owes everyone. Always equals the program's balance. */
-  async totalOwed(): Promise<bigint> {
-    return big(await this.client.admin.totalOwed().call());
+  /**
+   * What the rail owes everyone in `asset` (default VARA). At rest it equals
+   * the rail's balance of that asset.
+   */
+  async totalOwed(asset: Asset = 'VARA'): Promise<bigint> {
+    return big(await this.client.admin.totalOwed(fromAsset(v.asset('asset', asset))).call());
   }
 
   /** The latest block number, for expiries. A block is about 3 seconds. */
@@ -463,6 +635,16 @@ export class Uzoza {
         return this.send(() => a.proposeAdmin(p), s, done, o);
       },
       acceptAdmin: async (s: Signer, o?: TxOptions) => this.send(() => a.acceptAdmin(), s, done, o),
+      addToken: async (s: Signer, token: Address, vaultCap: bigint, o?: TxOptions) => {
+        const t = v.address('token', token);
+        const cap = v.amount('vaultCap', vaultCap);
+        return this.send(() => a.addToken(t, cap), s, done, o);
+      },
+      raiseTokenCap: async (s: Signer, token: Address, newCap: bigint, o?: TxOptions) => {
+        const t = v.address('token', token);
+        const cap = v.amount('newCap', newCap);
+        return this.send(() => a.raiseTokenCap(t, cap), s, done, o);
+      },
       renounce: async (s: Signer, o?: TxOptions) => this.send(() => a.renounce(), s, done, o),
     };
   }
@@ -521,7 +703,7 @@ export class Uzoza {
       }
       const info: TxInfo = { txHash: sent.txHash, blockHash: sent.blockHash, msgId: sent.msgId };
 
-      const msg = await this.waitForReply(sent.msgId, sent.blockHash, timeoutMs, info);
+      const msg = await this.waitForReply(this.programId, sent.msgId, sent.blockHash, timeoutMs, info);
       const payload: Uint8Array = msg.payload.toU8a(true);
       const err = errorFromReply(msg.details.unwrap().code.toU8a(), payload, this.api.specVersion, false);
       if (err) throw new UzozaError(err.code, err.message.replace(/^[^:]+: /, ''), false, info);
@@ -533,8 +715,68 @@ export class Uzoza {
     });
   }
 
-  /** Waits for the program's reply to `msgId`, from the transaction's block on. */
-  private waitForReply(msgId: Hex, blockHash: Hex, timeoutMs: number, info: TxInfo): Promise<any> {
+  /**
+   * Sends a raw message to another program (a token) with the same
+   * safeguards as rail calls: dry run first, per-signer queue, reply timeout,
+   * typed errors.
+   */
+  private async sendRaw<T>(
+    destination: Hex,
+    payload: Hex,
+    signer: Signer,
+    decode: (reply: Uint8Array) => T,
+    opts: TxOptions = {},
+  ): Promise<TxResult<T>> {
+    const from = v.signer(signer);
+    const margin = opts.gasMarginPercent ?? 10;
+    const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    return this.queue.run(from, async () => {
+      let dry;
+      try {
+        dry = await this.api.message.calculateReply({
+          origin: from,
+          destination,
+          payload,
+          value: 0n,
+          gasLimit: this.api.blockGasLimit.toBigInt(),
+        });
+      } catch (e) {
+        throw new UzozaError('Execution', `Dry run failed: ${messageOf(e)}`, true, { cause: e });
+      }
+      const dryErr = errorFromReply(dry.code.toU8a(), dry.payload.toU8a(true), this.api.specVersion, true);
+      if (dryErr) throw dryErr;
+
+      let gasLimit: bigint;
+      try {
+        const gas = await this.api.program.calculateGas.handle(from, destination, payload, 0, true);
+        const min = BigInt(gas.min_limit.toString());
+        gasLimit = min + (min * BigInt(margin)) / 100n;
+      } catch (e) {
+        throw new UzozaError('Execution', `Gas estimate failed: ${messageOf(e)}`, true, { cause: e });
+      }
+      let tx: any = this.api.message.send({ destination, payload, gasLimit, value: 0 });
+      if (opts.voucher) tx = this.api.voucher.call(opts.voucher, { SendMessage: tx });
+
+      let sent: { msgId: Hex; blockHash: Hex; txHash: Hex; isFinalized: Promise<boolean> };
+      try {
+        sent = await submitExtrinsic(this.api, tx, signer);
+      } catch (e) {
+        throw submitError(e);
+      }
+      const info: TxInfo = { txHash: sent.txHash, blockHash: sent.blockHash, msgId: sent.msgId };
+      const msg = await this.waitForReply(destination, sent.msgId, sent.blockHash, timeoutMs, info);
+      const reply: Uint8Array = msg.payload.toU8a(true);
+      const err = errorFromReply(msg.details.unwrap().code.toU8a(), reply, this.api.specVersion, false);
+      if (err) throw new UzozaError(err.code, err.message.replace(/^[^:]+: /, ''), false, info);
+      if (opts.waitFor === 'finalized') {
+        await withTimeout(sent.isFinalized, timeoutMs, () => new UzozaError('Timeout', 'Block not finalized in time', false, info));
+      }
+      return { ...info, result: decode(reply) };
+    });
+  }
+
+  /** Waits for `source`'s reply to `msgId`, from the transaction's block on. */
+  private waitForReply(source: Hex, msgId: Hex, blockHash: Hex, timeoutMs: number, info: TxInfo): Promise<any> {
     return new Promise((resolve, reject) => {
       let done = false;
       let unsub: (() => void) | undefined;
@@ -554,7 +796,7 @@ export class Uzoza {
           'UserMessageSent',
           (event: any) => {
             const m = event.data.message;
-            if (!m.source.eq(this.programId) || !m.details.isSome) return;
+            if (!m.source.eq(source) || !m.details.isSome) return;
             if (m.details.unwrap().to.toHex() !== msgId) return;
             finish(() => resolve(m));
           },
@@ -581,6 +823,46 @@ function messagePayload(builder: Builder): Hex {
   const tx = builder.extrinsic;
   if (tx.method.method !== 'sendMessage') throw new Error(`Unexpected extrinsic ${tx.method.method}`);
   return tx.args[1].toHex();
+}
+
+const ZERO = `0x${'00'.repeat(32)}` as Hex;
+
+function hexToBytes(h: Hex): Uint8Array {
+  return hexToU8a(h);
+}
+
+/**
+ * Signs and submits an extrinsic, resolving once it is in a block with the
+ * id of the message it queued.
+ */
+function submitExtrinsic(
+  api: GearApi,
+  tx: any,
+  signer: Signer,
+): Promise<{ msgId: Hex; blockHash: Hex; txHash: Hex; isFinalized: Promise<boolean> }> {
+  let resolveFinalized: (v: boolean) => void = () => undefined;
+  const isFinalized = new Promise<boolean>((res) => {
+    resolveFinalized = res;
+  });
+  return new Promise((resolve, reject) => {
+    const account = 'signer' in signer && signer.signer ? signer.address : (signer as IKeyringPair);
+    const options = 'signer' in signer && signer.signer ? { signer: signer.signer } : {};
+    tx.signAndSend(account, options, ({ events, status }: any) => {
+      if (status.isInBlock) {
+        let msgId: Hex | undefined;
+        for (const { event } of events) {
+          if (event.section === 'gear' && event.method === 'MessageQueued') msgId = event.data.id.toHex();
+          else if (event.method === 'ExtrinsicFailed') reject(api.getExtrinsicFailedError(event));
+          else if (event.method === 'ExtrinsicSuccess') {
+            if (!msgId) return reject(new Error('No message was queued'));
+            resolve({ msgId, blockHash: status.asInBlock.toHex(), txHash: tx.hash.toHex(), isFinalized });
+          }
+        }
+      } else if (status.isFinalized) {
+        resolveFinalized(true);
+      }
+    }).catch((e: unknown) => reject(e));
+  });
 }
 
 function messageOf(e: unknown): string {

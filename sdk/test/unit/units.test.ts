@@ -35,3 +35,17 @@ describe('formatVara', () => {
     }
   });
 });
+
+import { formatUnits, parseUnits } from '../../src/index.js';
+
+describe('parseUnits and formatUnits', () => {
+  it('handle 6-decimal stablecoins', () => {
+    expect(parseUnits('1', 6)).toBe(1_000_000n);
+    expect(parseUnits('0.000001', 6)).toBe(1n);
+    expect(parseUnits(0.01, 6)).toBe(10_000n);
+    expect(() => parseUnits('0.0000001', 6)).toThrow();
+    expect(formatUnits(1_500_000n, 6)).toBe('1.5');
+    expect(formatUnits(1n, 6)).toBe('0.000001');
+    expect(formatUnits(7n, 0)).toBe('7');
+  });
+});

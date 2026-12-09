@@ -6,7 +6,9 @@ export {
   type ConnectOptions,
   type PayOnceResult,
   type ReceiptFilter,
+  type TokenTxOptions,
 } from './client.js';
+export { TOKENS, encodeVftCall } from './token.js';
 export {
   UzozaError,
   RAIL_ERRORS,
@@ -15,10 +17,14 @@ export {
   type UzozaErrorDetails,
   decodeRailError,
 } from './errors.js';
-export { VARA, VARA_DECIMALS, parseVara, formatVara } from './units.js';
+export { VARA, VARA_DECIMALS, parseVara, formatVara, parseUnits, formatUnits } from './units.js';
 export { callRef, randomCallRef, type CallRef } from './call-ref.js';
 export { toActorId, sameActor, type Address, type Hex } from './address.js';
 export type {
+  Asset,
+  TokenMove,
+  TokenClose,
+  ClaimOutcome,
   Vault,
   MandateTerms,
   MandateStatus,

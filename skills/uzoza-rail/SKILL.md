@@ -76,10 +76,31 @@ Read your remaining budget with `Mandate/Mandate(vault_id, agent)`. It returns `
 
 ```
 Pay/ReceiptFor(vault_id: u64, call_ref: H256) -> Option<Receipt>
-Receipt { id, kind, vault_id, tab_id, agent, payee, amount, call_ref, block }
+Receipt { id, kind, asset, vault_id, tab_id, agent, payee, amount, call_ref, block }
 ```
 
-Serve the call only if the receipt exists, `payee` is your address, `amount` is at least your price and `kind` is `Pay`. You can also follow the `Paid(Receipt)` event. Receipts stay queryable for about a day; events are the permanent record.
+Serve the call only if the receipt exists, `payee` is your address, `asset` is the asset you price in (`Vara`, or `Token(<WUSDT program id>)`), `amount` is at least your price and `kind` is `Pay`. You can also follow the `Paid(Receipt)` event. Receipts stay queryable for about a day; events are the permanent record.
+
+## Stablecoin vaults (WUSDT, WUSDC)
+
+A vault holds one asset, chosen at creation. For a stablecoin:
+
+```
+Vault/CreateTokenVault(token: ActorId) -> u64
+<token> Vft/Approve(spender: <rail>, value: U256)      # Sails v1 message to the token, from the owner
+Vault/DepositToken(vault_id: u64, amount: u128) -> TokenMove
+Vault/WithdrawToken(vault_id, amount) -> TokenMove      # owner only, never paused by the rail
+Vault/CloseTokenVault(vault_id) -> TokenClose
+Pay/PayDirectToken(token, payee, amount, call_ref) -> PayOutcome   # after Vft/Approve
+Tab/ClaimTokenCredits(token) -> ClaimOutcome           # token tab draws land in credits
+```
+
+Mainnet tokens (6 decimals): WUSDT `0x4255ff4a87a4c13dc39f74ace8c4948bbef2f75fb639d66639a1cfcc99e6243e`, WUSDC `0xd1de816d7dce6439504552686ab333e5b7302b1549763656b30af1f8a5871b6a`. Check `Admin/Config.tokens` for what the rail accepts.
+
+Token payments have no 1-VARA minimum. Outcomes:
+
+- `Failed`: the token refused (for example, it is paused by its bridge admin); nothing moved.
+- `Pending`: no answer yet; the rail settles it when the reply arrives.
 
 ## Metered tabs: prices under 1 VARA, or many calls
 
@@ -136,7 +157,7 @@ The full list is the `RailError` enum in the IDL.
 | Payees per mandate | 32 |
 | Open tabs per vault | 16 |
 | Receipts kept per vault | 128, for about a day |
-| Deposit cap per vault | Set at deploy; can only go up. Read it from `Admin/Config` |
+| Deposit cap per vault | Per asset, set at deploy; can only go up. Read it from `Admin/Config` (`vault_cap`, `tokens`) |
 
 ## Safety
 

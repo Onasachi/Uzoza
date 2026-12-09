@@ -5,13 +5,18 @@ import {ActorId, H256, QueryBuilderWithHeader, TransactionBuilderWithHeader, Typ
 import {InterfaceId, SailsMessageHeader} from "sails-js/parser";
 import type {IStructField} from "sails-js/types";
 
+/**
+ * A token the rail accepts.
+ */
+export interface TokenInfo { token: ActorId; vault_cap: bigint }
+
 export class UzozaRailClient {
     private _typeResolver: TypeResolver;
     constructor(
         public api: GearApi,
         private _programId?: `0x${string}`,
     ) {
-        this._typeResolver = new TypeResolver([]);
+        this._typeResolver = new TypeResolver([{"name":"TokenInfo","kind":"struct","fields":[{"name":"token","type":"ActorId"},{"name":"vault_cap","type":"u128","docs":["Per-vault deposit cap in the token's smallest unit. Raise-only."]}],"docs":["A token the rail accepts."]}]);
     }
 
     private get registry() {
@@ -24,18 +29,19 @@ export class UzozaRailClient {
     }
 
     /**
-     * Deploys the rail. The deployer becomes admin (pause, raise the cap).
-     * `vault_cap` is the beta per-vault deposit cap. The admin can raise it
-     * with `Admin/RaiseVaultCap`, never lower it.
+     * Deploys the rail. The deployer becomes admin (pause, raise caps, add
+     * tokens). `vault_cap` is the beta per-vault cap for VARA vaults;
+     * `tokens` are the accepted tokens with their per-vault caps. Caps can
+     * only be raised and tokens only added, never removed.
      */
-    public newCtorFromCode(code: Uint8Array | Buffer | HexString, vault_cap: bigint): TransactionBuilderWithHeader<null> {
+    public newCtorFromCode(code: Uint8Array | Buffer | HexString, vault_cap: bigint, tokens: TokenInfo[]): TransactionBuilderWithHeader<null> {
         const builder = new TransactionBuilderWithHeader<null>(
             this.api,
             this.registry,
             "upload_program",
             SailsMessageHeader.v1(InterfaceId.zero(), 0, 0),
-            vault_cap,
-            this._typeResolver.getTypeDeclString("u128"),
+            [vault_cap, tokens],
+            this._typeResolver.getTypeDeclString({"kind":"tuple","types":["u128", {"kind":"slice","item":{"kind":"named","name":"TokenInfo"}}]}),
             this._typeResolver.getTypeDeclString("String"),
             code,
         );
@@ -44,18 +50,19 @@ export class UzozaRailClient {
     }
 
     /**
-     * Deploys the rail. The deployer becomes admin (pause, raise the cap).
-     * `vault_cap` is the beta per-vault deposit cap. The admin can raise it
-     * with `Admin/RaiseVaultCap`, never lower it.
+     * Deploys the rail. The deployer becomes admin (pause, raise caps, add
+     * tokens). `vault_cap` is the beta per-vault cap for VARA vaults;
+     * `tokens` are the accepted tokens with their per-vault caps. Caps can
+     * only be raised and tokens only added, never removed.
      */
-    public newCtorFromCodeId(codeId: `0x${string}`, vault_cap: bigint): TransactionBuilderWithHeader<null> {
+    public newCtorFromCodeId(codeId: `0x${string}`, vault_cap: bigint, tokens: TokenInfo[]): TransactionBuilderWithHeader<null> {
         const builder = new TransactionBuilderWithHeader<null>(
             this.api,
             this.registry,
             "create_program",
             SailsMessageHeader.v1(InterfaceId.zero(), 0, 0),
-            vault_cap,
-            this._typeResolver.getTypeDeclString("u128"),
+            [vault_cap, tokens],
+            this._typeResolver.getTypeDeclString({"kind":"tuple","types":["u128", {"kind":"slice","item":{"kind":"named","name":"TokenInfo"}}]}),
             this._typeResolver.getTypeDeclString("String"),
             codeId,
         );
@@ -85,15 +92,61 @@ export class UzozaRailClient {
 }
 
 /**
+ * What a vault holds. Every amount on a vault, its mandates, tabs and
+ * receipts is in this asset's smallest unit.
+ */
+export type Asset = { /**
+ * Native VARA (12 decimals).
+ */
+Vara: null } | { /**
+ * A registered VFT token program, such as WUSDT or WUSDC.
+ */
+Token: ActorId };
+
+/**
  * Business errors returned to callers. A call that returns one of these
  * makes no state change and moves no value.
  */
-export type RailError = "Paused" | "VaultNotFound" | "NotVaultOwner" | "ZeroAmount" | "VaultCapExceeded" | "InsufficientBalance" | "BelowExistentialDeposit" | "NotAdmin" | "TransferFailed" | "MandateNotFound" | "MandateExpired" | "InvalidMandate" | "PayeeNotAllowed" | "PerPaymentCapExceeded" | "PeriodBudgetExceeded" | "DuplicateCallRef" | "OwnerCannotBeAgent" | "UnexpectedValue" | "Overflow" | "TooManyVaults" | "TooManyAgents" | "InvalidAgent" | "InvalidPayee" | "LifetimeCapExceeded" | "VaultNotEmpty" | "TabNotFound" | "NotTabProvider" | "TabExpired" | "InvalidTab" | "PerDrawCapExceeded" | "TabLimitExceeded" | "TooManyTabs" | "TabCloseNotAllowed" | "NoCredits" | "NotPendingAdmin" | "InvalidAdmin" | "CapNotRaised";
+export type RailError = "Paused" | "VaultNotFound" | "NotVaultOwner" | "ZeroAmount" | "VaultCapExceeded" | "InsufficientBalance" | "BelowExistentialDeposit" | "NotAdmin" | "TransferFailed" | "MandateNotFound" | "MandateExpired" | "InvalidMandate" | "PayeeNotAllowed" | "PerPaymentCapExceeded" | "PeriodBudgetExceeded" | "DuplicateCallRef" | "OwnerCannotBeAgent" | "UnexpectedValue" | "Overflow" | "TooManyVaults" | "TooManyAgents" | "InvalidAgent" | "InvalidPayee" | "LifetimeCapExceeded" | "VaultNotEmpty" | "TabNotFound" | "NotTabProvider" | "TabExpired" | "InvalidTab" | "PerDrawCapExceeded" | "TabLimitExceeded" | "TooManyTabs" | "TabCloseNotAllowed" | "NoCredits" | "NotPendingAdmin" | "InvalidAdmin" | "CapNotRaised" | "WrongAsset" | "TokenNotAllowed" | "TokenAlreadyAdded" | "TooManyTokens";
 
 /**
- * One owner's pot of VARA.
+ * What `close_token_vault` did.
  */
-export interface VaultInfo { owner: ActorId; balance: bigint; reserved: bigint; in_flight: bigint }
+export type TokenClose = { /**
+ * The balance was sent to the owner and the vault is closed.
+ */
+Closed: { returned: bigint } } | { /**
+ * The balance was sent, but a deposit arrived meanwhile, so the vault
+ * stays open. Close it again.
+ */
+Emptied: { returned: bigint } } | { /**
+ * The token refused; the vault is unchanged.
+ */
+Failed: { balance: bigint } } | { /**
+ * The token has not answered yet; the rail settles it when it does.
+ */
+Pending: null };
+
+/**
+ * What a token deposit or withdrawal did.
+ */
+export type TokenMove = { /**
+ * The tokens moved. `balance` is the vault's free balance after.
+ */
+Done: { balance: bigint } } | { /**
+ * The token refused (no allowance or balance, or the token is paused).
+ * Nothing moved; `balance` is unchanged.
+ */
+Failed: { balance: bigint } } | { /**
+ * The token has not answered yet. The rail settles the move the moment
+ * it does; check the vault later.
+ */
+Pending: null };
+
+/**
+ * One owner's pot of a single asset.
+ */
+export interface VaultInfo { owner: ActorId; asset: Asset; balance: bigint; reserved: bigint; in_flight: bigint; pending_in: bigint }
 
 export class Vault {
     private _typeResolver: TypeResolver;
@@ -102,16 +155,34 @@ export class Vault {
         private _programId: HexString,
         private _routeIdx: number = 0,
     ) {
-        this._typeResolver = new TypeResolver([{"name":"RailError","kind":"enum","variants":[{"name":"Paused","fields":[],"entry_id":0,"docs":["The program is paused: new deposits and payments are refused."]},{"name":"VaultNotFound","fields":[],"entry_id":0,"docs":["No vault with this id."]},{"name":"NotVaultOwner","fields":[],"entry_id":0,"docs":["Caller is not the owner of this vault."]},{"name":"ZeroAmount","fields":[],"entry_id":0,"docs":["The call needs a non-zero amount (or attached value)."]},{"name":"VaultCapExceeded","fields":[],"entry_id":0,"docs":["The deposit would take the vault above the beta per-vault cap."]},{"name":"InsufficientBalance","fields":[],"entry_id":0,"docs":["The vault's free balance does not cover the amount."]},{"name":"BelowExistentialDeposit","fields":[],"entry_id":0,"docs":["A value transfer must be zero or at least the existential deposit."]},{"name":"NotAdmin","fields":[],"entry_id":0,"docs":["Caller is not the admin, or the admin role was renounced."]},{"name":"TransferFailed","fields":[],"entry_id":0,"docs":["The runtime refused to send the value."]},{"name":"MandateNotFound","fields":[],"entry_id":0,"docs":["No mandate for this agent on this vault."]},{"name":"MandateExpired","fields":[],"entry_id":0,"docs":["The mandate's `expires_at` block has passed."]},{"name":"InvalidMandate","fields":[],"entry_id":0,"docs":["The mandate terms are malformed: a zero cap or period, an expiry in","the past, a per-payment cap above the period or lifetime cap, or no","payees / too many payees."]},{"name":"PayeeNotAllowed","fields":[],"entry_id":0,"docs":["The payee is not on the mandate's whitelist."]},{"name":"PerPaymentCapExceeded","fields":[],"entry_id":0,"docs":["The amount is above the mandate's per-payment cap."]},{"name":"PeriodBudgetExceeded","fields":[],"entry_id":0,"docs":["The amount does not fit in what is left of the period budget."]},{"name":"DuplicateCallRef","fields":[],"entry_id":0,"docs":["This `call_ref` was already used on this vault (or by this payer)."]},{"name":"OwnerCannotBeAgent","fields":[],"entry_id":0,"docs":["The vault owner cannot also be an agent on their own vault."]},{"name":"UnexpectedValue","fields":[],"entry_id":0,"docs":["Value was attached to a call that does not take value."]},{"name":"Overflow","fields":[],"entry_id":0,"docs":["Arithmetic overflow."]},{"name":"TooManyVaults","fields":[],"entry_id":0,"docs":["The owner already holds the maximum number of vaults."]},{"name":"TooManyAgents","fields":[],"entry_id":0,"docs":["The vault already has the maximum number of agents."]},{"name":"InvalidAgent","fields":[],"entry_id":0,"docs":["The agent is the zero address or the rail program itself."]},{"name":"InvalidPayee","fields":[],"entry_id":0,"docs":["A payee is the zero address or the rail program itself."]},{"name":"LifetimeCapExceeded","fields":[],"entry_id":0,"docs":["The amount does not fit in what is left of the mandate's lifetime cap."]},{"name":"VaultNotEmpty","fields":[],"entry_id":0,"docs":["The vault still holds funds, open tabs or payments in flight."]},{"name":"TabNotFound","fields":[],"entry_id":0,"docs":["No open tab with this id."]},{"name":"NotTabProvider","fields":[],"entry_id":0,"docs":["Only the tab's provider can draw from it."]},{"name":"TabExpired","fields":[],"entry_id":0,"docs":["The tab's `expires_at` block has passed; it can only be closed."]},{"name":"InvalidTab","fields":[],"entry_id":0,"docs":["The tab terms are malformed: a zero limit or per-draw cap, a per-draw","cap above the limit or the mandate's per-payment cap, or an expiry in","the past or after the mandate's."]},{"name":"PerDrawCapExceeded","fields":[],"entry_id":0,"docs":["The draw is above the tab's per-draw cap."]},{"name":"TabLimitExceeded","fields":[],"entry_id":0,"docs":["The draw does not fit in what is left of the tab."]},{"name":"TooManyTabs","fields":[],"entry_id":0,"docs":["The vault already has the maximum number of open tabs."]},{"name":"TabCloseNotAllowed","fields":[],"entry_id":0,"docs":["Only the vault owner, the agent that opened the tab or its provider","can close it before it expires; after that, anyone can."]},{"name":"NoCredits","fields":[],"entry_id":0,"docs":["There are no credits to claim."]},{"name":"NotPendingAdmin","fields":[],"entry_id":0,"docs":["The caller is not the proposed admin."]},{"name":"InvalidAdmin","fields":[],"entry_id":0,"docs":["The proposed admin is the zero address, the rail itself, or the","current admin."]},{"name":"CapNotRaised","fields":[],"entry_id":0,"docs":["The new deposit cap is not above the current one. The cap can only","go up."]}],"docs":["Business errors returned to callers. A call that returns one of these","makes no state change and moves no value."]}, {"name":"VaultInfo","kind":"struct","fields":[{"name":"owner","type":"ActorId"},{"name":"balance","type":"u128","docs":["Free balance: what can be paid out or withdrawn right now."]},{"name":"reserved","type":"u128","docs":["Amount reserved in open tabs, including drawn but unsettled amounts."]},{"name":"in_flight","type":"u128","docs":["Amount sent to payees whose delivery is not yet confirmed. It is","re-credited to `balance` if the transfer bounces."]}],"docs":["One owner's pot of VARA."]}]);
+        this._typeResolver = new TypeResolver([{"name":"Asset","kind":"enum","variants":[{"name":"Vara","fields":[],"entry_id":0,"docs":["Native VARA (12 decimals)."]},{"name":"Token","fields":[{"type":"ActorId"}],"entry_id":0,"docs":["A registered VFT token program, such as WUSDT or WUSDC."]}],"docs":["What a vault holds. Every amount on a vault, its mandates, tabs and","receipts is in this asset's smallest unit."]}, {"name":"RailError","kind":"enum","variants":[{"name":"Paused","fields":[],"entry_id":0,"docs":["The program is paused: new deposits and payments are refused."]},{"name":"VaultNotFound","fields":[],"entry_id":0,"docs":["No vault with this id."]},{"name":"NotVaultOwner","fields":[],"entry_id":0,"docs":["Caller is not the owner of this vault."]},{"name":"ZeroAmount","fields":[],"entry_id":0,"docs":["The call needs a non-zero amount (or attached value)."]},{"name":"VaultCapExceeded","fields":[],"entry_id":0,"docs":["The deposit would take the vault above the beta per-vault cap."]},{"name":"InsufficientBalance","fields":[],"entry_id":0,"docs":["The vault's free balance does not cover the amount."]},{"name":"BelowExistentialDeposit","fields":[],"entry_id":0,"docs":["A value transfer must be zero or at least the existential deposit."]},{"name":"NotAdmin","fields":[],"entry_id":0,"docs":["Caller is not the admin, or the admin role was renounced."]},{"name":"TransferFailed","fields":[],"entry_id":0,"docs":["The runtime refused to send the value."]},{"name":"MandateNotFound","fields":[],"entry_id":0,"docs":["No mandate for this agent on this vault."]},{"name":"MandateExpired","fields":[],"entry_id":0,"docs":["The mandate's `expires_at` block has passed."]},{"name":"InvalidMandate","fields":[],"entry_id":0,"docs":["The mandate terms are malformed: a zero cap or period, an expiry in","the past, a per-payment cap above the period or lifetime cap, or no","payees / too many payees."]},{"name":"PayeeNotAllowed","fields":[],"entry_id":0,"docs":["The payee is not on the mandate's whitelist."]},{"name":"PerPaymentCapExceeded","fields":[],"entry_id":0,"docs":["The amount is above the mandate's per-payment cap."]},{"name":"PeriodBudgetExceeded","fields":[],"entry_id":0,"docs":["The amount does not fit in what is left of the period budget."]},{"name":"DuplicateCallRef","fields":[],"entry_id":0,"docs":["This `call_ref` was already used on this vault (or by this payer)."]},{"name":"OwnerCannotBeAgent","fields":[],"entry_id":0,"docs":["The vault owner cannot also be an agent on their own vault."]},{"name":"UnexpectedValue","fields":[],"entry_id":0,"docs":["Value was attached to a call that does not take value."]},{"name":"Overflow","fields":[],"entry_id":0,"docs":["Arithmetic overflow."]},{"name":"TooManyVaults","fields":[],"entry_id":0,"docs":["The owner already holds the maximum number of vaults."]},{"name":"TooManyAgents","fields":[],"entry_id":0,"docs":["The vault already has the maximum number of agents."]},{"name":"InvalidAgent","fields":[],"entry_id":0,"docs":["The agent is the zero address or the rail program itself."]},{"name":"InvalidPayee","fields":[],"entry_id":0,"docs":["A payee is the zero address or the rail program itself."]},{"name":"LifetimeCapExceeded","fields":[],"entry_id":0,"docs":["The amount does not fit in what is left of the mandate's lifetime cap."]},{"name":"VaultNotEmpty","fields":[],"entry_id":0,"docs":["The vault still holds funds, open tabs or payments in flight."]},{"name":"TabNotFound","fields":[],"entry_id":0,"docs":["No open tab with this id."]},{"name":"NotTabProvider","fields":[],"entry_id":0,"docs":["Only the tab's provider can draw from it."]},{"name":"TabExpired","fields":[],"entry_id":0,"docs":["The tab's `expires_at` block has passed; it can only be closed."]},{"name":"InvalidTab","fields":[],"entry_id":0,"docs":["The tab terms are malformed: a zero limit or per-draw cap, a per-draw","cap above the limit or the mandate's per-payment cap, or an expiry in","the past or after the mandate's."]},{"name":"PerDrawCapExceeded","fields":[],"entry_id":0,"docs":["The draw is above the tab's per-draw cap."]},{"name":"TabLimitExceeded","fields":[],"entry_id":0,"docs":["The draw does not fit in what is left of the tab."]},{"name":"TooManyTabs","fields":[],"entry_id":0,"docs":["The vault already has the maximum number of open tabs."]},{"name":"TabCloseNotAllowed","fields":[],"entry_id":0,"docs":["Only the vault owner, the agent that opened the tab or its provider","can close it before it expires; after that, anyone can."]},{"name":"NoCredits","fields":[],"entry_id":0,"docs":["There are no credits to claim."]},{"name":"NotPendingAdmin","fields":[],"entry_id":0,"docs":["The caller is not the proposed admin."]},{"name":"InvalidAdmin","fields":[],"entry_id":0,"docs":["The proposed admin is the zero address, the rail itself, or the","current admin."]},{"name":"CapNotRaised","fields":[],"entry_id":0,"docs":["The new deposit cap is not above the current one. The cap can only","go up."]},{"name":"WrongAsset","fields":[],"entry_id":0,"docs":["The call is for a different asset than the vault holds (a VARA call","on a token vault, or the reverse)."]},{"name":"TokenNotAllowed","fields":[],"entry_id":0,"docs":["The token is not in the rail's registry."]},{"name":"TokenAlreadyAdded","fields":[],"entry_id":0,"docs":["The token is already in the registry."]},{"name":"TooManyTokens","fields":[],"entry_id":0,"docs":["The registry already holds the maximum number of tokens."]}],"docs":["Business errors returned to callers. A call that returns one of these","makes no state change and moves no value."]}, {"name":"TokenClose","kind":"enum","variants":[{"name":"Closed","fields":[{"name":"returned","type":"u128"}],"entry_id":0,"docs":["The balance was sent to the owner and the vault is closed."]},{"name":"Emptied","fields":[{"name":"returned","type":"u128"}],"entry_id":0,"docs":["The balance was sent, but a deposit arrived meanwhile, so the vault","stays open. Close it again."]},{"name":"Failed","fields":[{"name":"balance","type":"u128"}],"entry_id":0,"docs":["The token refused; the vault is unchanged."]},{"name":"Pending","fields":[],"entry_id":0,"docs":["The token has not answered yet; the rail settles it when it does."]}],"docs":["What `close_token_vault` did."]}, {"name":"TokenMove","kind":"enum","variants":[{"name":"Done","fields":[{"name":"balance","type":"u128"}],"entry_id":0,"docs":["The tokens moved. `balance` is the vault's free balance after."]},{"name":"Failed","fields":[{"name":"balance","type":"u128"}],"entry_id":0,"docs":["The token refused (no allowance or balance, or the token is paused).","Nothing moved; `balance` is unchanged."]},{"name":"Pending","fields":[],"entry_id":0,"docs":["The token has not answered yet. The rail settles the move the moment","it does; check the vault later."]}],"docs":["What a token deposit or withdrawal did."]}, {"name":"VaultInfo","kind":"struct","fields":[{"name":"owner","type":"ActorId"},{"name":"asset","type":{"kind":"named","name":"Asset"},"docs":["The vault's asset, fixed at creation."]},{"name":"balance","type":"u128","docs":["Free balance: what can be paid out or withdrawn right now."]},{"name":"reserved","type":"u128","docs":["Amount reserved in open tabs, including drawn but unsettled amounts."]},{"name":"in_flight","type":"u128","docs":["Amount sent to payees whose delivery is not yet confirmed. It is","re-credited to `balance` if the transfer bounces."]},{"name":"pending_in","type":"u128","docs":["Token deposits requested from the owner but not yet confirmed by the","token. Not owned by the rail until confirmed; counts toward the cap."]}],"docs":["One owner's pot of a single asset."]}]);
     }
     private get registry() {
         return this._typeResolver.registry;
     }
     public get interfaceId(): InterfaceId {
-        return InterfaceId.from("0x09933cb0a9b3ac7e");
+        return InterfaceId.from("0x62a6d728d03e4c86");
     }
     /**
-     * Closes the vault, revokes every mandate on it and returns the whole
+     * Closes a token vault: sends its whole balance to the owner, revokes
+     * every mandate and removes the vault. Owner only, never pausable. The
+     * vault must have no open tabs and nothing in flight or pending.
+     */
+    public closeTokenVault(vault_id: number): TransactionBuilderWithHeader<{ ok: TokenClose } | { err: RailError }> {
+        return new TransactionBuilderWithHeader<{ ok: TokenClose } | { err: RailError }>(
+            this._api,
+            this.registry,
+            "send_message",
+            SailsMessageHeader.v1(this.interfaceId, 0, this._routeIdx),
+            vault_id,
+            this._typeResolver.getTypeDeclString("u64"),
+            this._typeResolver.getTypeDeclString({"kind":"named","name":"TokenClose"}),
+            this._programId,
+        );
+    }
+
+    /**
+     * Closes a VARA vault, revokes every mandate on it and returns the whole
      * remaining balance to the owner in the reply.
      * 
      * Owner only, never pausable. The vault must have no open tabs and no
@@ -124,7 +195,7 @@ export class Vault {
             this._api,
             this.registry,
             "send_message",
-            SailsMessageHeader.v1(this.interfaceId, 0, this._routeIdx),
+            SailsMessageHeader.v1(this.interfaceId, 1, this._routeIdx),
             vault_id,
             this._typeResolver.getTypeDeclString("u64"),
             this._typeResolver.getTypeDeclString("u128"),
@@ -133,7 +204,24 @@ export class Vault {
     }
 
     /**
-     * Opens a vault owned by the caller, funded with the attached VARA.
+     * Opens an empty vault for a registered `token`, owned by the caller.
+     * Fund it with `deposit_token`. Pausable.
+     */
+    public createTokenVault(token: ActorId): TransactionBuilderWithHeader<{ ok: number } | { err: RailError }> {
+        return new TransactionBuilderWithHeader<{ ok: number } | { err: RailError }>(
+            this._api,
+            this.registry,
+            "send_message",
+            SailsMessageHeader.v1(this.interfaceId, 2, this._routeIdx),
+            token,
+            this._typeResolver.getTypeDeclString("ActorId"),
+            this._typeResolver.getTypeDeclString("u64"),
+            this._programId,
+        );
+    }
+
+    /**
+     * Opens a VARA vault owned by the caller, funded with the attached VARA.
      * A first deposit is required. Pausable.
      */
     public createVault(): TransactionBuilderWithHeader<{ ok: number } | { err: RailError }> {
@@ -141,7 +229,7 @@ export class Vault {
             this._api,
             this.registry,
             "send_message",
-            SailsMessageHeader.v1(this.interfaceId, 1, this._routeIdx),
+            SailsMessageHeader.v1(this.interfaceId, 3, this._routeIdx),
             null,
             null,
             this._typeResolver.getTypeDeclString("u64"),
@@ -150,17 +238,38 @@ export class Vault {
     }
 
     /**
-     * Adds the attached VARA to the vault. Owner only. Pausable.
+     * Adds the attached VARA to a VARA vault. Owner only. Pausable.
      */
     public deposit(vault_id: number): TransactionBuilderWithHeader<{ ok: bigint } | { err: RailError }> {
         return new TransactionBuilderWithHeader<{ ok: bigint } | { err: RailError }>(
             this._api,
             this.registry,
             "send_message",
-            SailsMessageHeader.v1(this.interfaceId, 2, this._routeIdx),
+            SailsMessageHeader.v1(this.interfaceId, 4, this._routeIdx),
             vault_id,
             this._typeResolver.getTypeDeclString("u64"),
             this._typeResolver.getTypeDeclString("u128"),
+            this._programId,
+        );
+    }
+
+    /**
+     * Pulls `amount` of the vault's token from the owner into the vault.
+     * The owner first approves the rail for at least `amount` with the
+     * token's `Vft/Approve`. Owner only. Pausable.
+     * 
+     * If the token refuses (no allowance, too little balance, token
+     * paused), nothing moves and the result is `Failed`.
+     */
+    public depositToken(vault_id: number, amount: bigint): TransactionBuilderWithHeader<{ ok: TokenMove } | { err: RailError }> {
+        return new TransactionBuilderWithHeader<{ ok: TokenMove } | { err: RailError }>(
+            this._api,
+            this.registry,
+            "send_message",
+            SailsMessageHeader.v1(this.interfaceId, 5, this._routeIdx),
+            [vault_id, amount],
+            this._typeResolver.getTypeDeclString({"kind":"tuple","types":["u64", "u128"]}),
+            this._typeResolver.getTypeDeclString({"kind":"named","name":"TokenMove"}),
             this._programId,
         );
     }
@@ -173,7 +282,7 @@ export class Vault {
             this._api,
             this.registry,
             this._programId,
-            SailsMessageHeader.v1(this.interfaceId, 3, this._routeIdx),
+            SailsMessageHeader.v1(this.interfaceId, 6, this._routeIdx),
             vault_id,
             this._typeResolver.getTypeDeclString("u64"),
             this._typeResolver.getTypeDeclString({"kind":"named","name":"Option","generics":[{"kind":"named","name":"VaultInfo"}]}),
@@ -188,7 +297,7 @@ export class Vault {
             this._api,
             this.registry,
             this._programId,
-            SailsMessageHeader.v1(this.interfaceId, 4, this._routeIdx),
+            SailsMessageHeader.v1(this.interfaceId, 7, this._routeIdx),
             owner,
             this._typeResolver.getTypeDeclString("ActorId"),
             this._typeResolver.getTypeDeclString({"kind":"slice","item":{"kind":"tuple","types":["u64",{"kind":"named","name":"VaultInfo"}]}}),
@@ -196,7 +305,7 @@ export class Vault {
     }
 
     /**
-     * Sends `amount` of the vault's free balance to the owner.
+     * Sends `amount` of a VARA vault's free balance to the owner.
      * 
      * Owner only. Works at all times, including while the program is paused.
      * The value travels in the reply, so it can only ever reach the caller,
@@ -207,7 +316,7 @@ export class Vault {
             this._api,
             this.registry,
             "send_message",
-            SailsMessageHeader.v1(this.interfaceId, 5, this._routeIdx),
+            SailsMessageHeader.v1(this.interfaceId, 8, this._routeIdx),
             [vault_id, amount],
             this._typeResolver.getTypeDeclString({"kind":"tuple","types":["u64", "u128"]}),
             this._typeResolver.getTypeDeclString("u128"),
@@ -215,9 +324,29 @@ export class Vault {
         );
     }
 
+    /**
+     * Sends `amount` of a token vault's free balance to the owner.
+     * 
+     * Owner only, never pausable by the rail. The token itself can refuse
+     * (for example if its own admin paused it); then nothing moves and the
+     * result is `Failed`.
+     */
+    public withdrawToken(vault_id: number, amount: bigint): TransactionBuilderWithHeader<{ ok: TokenMove } | { err: RailError }> {
+        return new TransactionBuilderWithHeader<{ ok: TokenMove } | { err: RailError }>(
+            this._api,
+            this.registry,
+            "send_message",
+            SailsMessageHeader.v1(this.interfaceId, 9, this._routeIdx),
+            [vault_id, amount],
+            this._typeResolver.getTypeDeclString({"kind":"tuple","types":["u64", "u128"]}),
+            this._typeResolver.getTypeDeclString({"kind":"named","name":"TokenMove"}),
+            this._programId,
+        );
+    }
+
     public subscribeToClosedEvent<T = { vault_id: number; owner: ActorId; returned: bigint }>(callback: (eventData: T) => void | Promise<void>): Promise<() => void> {
         const interfaceIdu64 = this.interfaceId.asU64();
-        const eventFields = {"fields":[{"name":"vault_id","type":"u64"},{"name":"owner","type":"ActorId"},{"name":"returned","type":"u128","docs":["Value returned to the owner: the remaining balance plus any","value attached to the close call."]}]}.fields as IStructField[];
+        const eventFields = {"fields":[{"name":"vault_id","type":"u64"},{"name":"owner","type":"ActorId"},{"name":"returned","type":"u128","docs":["Amount returned to the owner: the remaining balance, plus any","VARA attached to the close call."]}]}.fields as IStructField[];
         const typeStr = this._typeResolver.getStructDef(eventFields, {}, true);
         return this._api.gearEvents.subscribeToGearEvent("UserMessageSent", ({ data: { message } }) => {
             if (!message.source.eq(this._programId)) return;
@@ -230,9 +359,9 @@ export class Vault {
         });
     }
 
-    public subscribeToCreatedEvent<T = { vault_id: number; owner: ActorId; amount: bigint }>(callback: (eventData: T) => void | Promise<void>): Promise<() => void> {
+    public subscribeToCreatedEvent<T = { vault_id: number; owner: ActorId; asset: Asset; amount: bigint }>(callback: (eventData: T) => void | Promise<void>): Promise<() => void> {
         const interfaceIdu64 = this.interfaceId.asU64();
-        const eventFields = {"fields":[{"name":"vault_id","type":"u64"},{"name":"owner","type":"ActorId"},{"name":"amount","type":"u128"}]}.fields as IStructField[];
+        const eventFields = {"fields":[{"name":"vault_id","type":"u64"},{"name":"owner","type":"ActorId"},{"name":"asset","type":{"kind":"named","name":"Asset"}},{"name":"amount","type":"u128"}]}.fields as IStructField[];
         const typeStr = this._typeResolver.getStructDef(eventFields, {}, true);
         return this._api.gearEvents.subscribeToGearEvent("UserMessageSent", ({ data: { message } }) => {
             if (!message.source.eq(this._programId)) return;
@@ -260,9 +389,13 @@ export class Vault {
         });
     }
 
-    public subscribeToWithdrawnEvent<T = { vault_id: number; to: ActorId; amount: bigint; balance: bigint }>(callback: (eventData: T) => void | Promise<void>): Promise<() => void> {
+    /**
+     * A token deposit or withdrawal did not go through; nothing moved and
+     * the vault is as it was.
+     */
+    public subscribeToTokenTransferFailedEvent<T = { vault_id: number; amount: bigint; deposit: boolean }>(callback: (eventData: T) => void | Promise<void>): Promise<() => void> {
         const interfaceIdu64 = this.interfaceId.asU64();
-        const eventFields = {"fields":[{"name":"vault_id","type":"u64"},{"name":"to","type":"ActorId"},{"name":"amount","type":"u128"},{"name":"balance","type":"u128"}]}.fields as IStructField[];
+        const eventFields = {"fields":[{"name":"vault_id","type":"u64"},{"name":"amount","type":"u128"},{"name":"deposit","type":"bool"}]}.fields as IStructField[];
         const typeStr = this._typeResolver.getStructDef(eventFields, {}, true);
         return this._api.gearEvents.subscribeToGearEvent("UserMessageSent", ({ data: { message } }) => {
             if (!message.source.eq(this._programId)) return;
@@ -274,7 +407,34 @@ export class Vault {
             }
         });
     }
+
+    public subscribeToWithdrawnEvent<T = { vault_id: number; to: ActorId; amount: bigint; balance: bigint }>(callback: (eventData: T) => void | Promise<void>): Promise<() => void> {
+        const interfaceIdu64 = this.interfaceId.asU64();
+        const eventFields = {"fields":[{"name":"vault_id","type":"u64"},{"name":"to","type":"ActorId"},{"name":"amount","type":"u128"},{"name":"balance","type":"u128"}]}.fields as IStructField[];
+        const typeStr = this._typeResolver.getStructDef(eventFields, {}, true);
+        return this._api.gearEvents.subscribeToGearEvent("UserMessageSent", ({ data: { message } }) => {
+            if (!message.source.eq(this._programId)) return;
+            if (!message.destination.eq(ZERO_ADDRESS)) return;
+
+            const { ok, header } = SailsMessageHeader.tryFromBytes(message.payload);
+            if (ok && header.interfaceId.asU64() === interfaceIdu64 && header.entryId === 4) {
+                callback(this.registry.createType(`([u8; 16], ${typeStr})`, message.payload)[1].toJSON() as T);
+            }
+        });
+    }
 }
+
+/**
+ * What a vault holds. Every amount on a vault, its mandates, tabs and
+ * receipts is in this asset's smallest unit.
+ */
+export type Asset = { /**
+ * Native VARA (12 decimals).
+ */
+Vara: null } | { /**
+ * A registered VFT token program, such as WUSDT or WUSDC.
+ */
+Token: ActorId };
 
 /**
  * What an agent key may spend from one vault.
@@ -295,12 +455,12 @@ export interface MandateTerms { per_payment_cap: bigint; period_cap: bigint; per
  * Business errors returned to callers. A call that returns one of these
  * makes no state change and moves no value.
  */
-export type RailError = "Paused" | "VaultNotFound" | "NotVaultOwner" | "ZeroAmount" | "VaultCapExceeded" | "InsufficientBalance" | "BelowExistentialDeposit" | "NotAdmin" | "TransferFailed" | "MandateNotFound" | "MandateExpired" | "InvalidMandate" | "PayeeNotAllowed" | "PerPaymentCapExceeded" | "PeriodBudgetExceeded" | "DuplicateCallRef" | "OwnerCannotBeAgent" | "UnexpectedValue" | "Overflow" | "TooManyVaults" | "TooManyAgents" | "InvalidAgent" | "InvalidPayee" | "LifetimeCapExceeded" | "VaultNotEmpty" | "TabNotFound" | "NotTabProvider" | "TabExpired" | "InvalidTab" | "PerDrawCapExceeded" | "TabLimitExceeded" | "TooManyTabs" | "TabCloseNotAllowed" | "NoCredits" | "NotPendingAdmin" | "InvalidAdmin" | "CapNotRaised";
+export type RailError = "Paused" | "VaultNotFound" | "NotVaultOwner" | "ZeroAmount" | "VaultCapExceeded" | "InsufficientBalance" | "BelowExistentialDeposit" | "NotAdmin" | "TransferFailed" | "MandateNotFound" | "MandateExpired" | "InvalidMandate" | "PayeeNotAllowed" | "PerPaymentCapExceeded" | "PeriodBudgetExceeded" | "DuplicateCallRef" | "OwnerCannotBeAgent" | "UnexpectedValue" | "Overflow" | "TooManyVaults" | "TooManyAgents" | "InvalidAgent" | "InvalidPayee" | "LifetimeCapExceeded" | "VaultNotEmpty" | "TabNotFound" | "NotTabProvider" | "TabExpired" | "InvalidTab" | "PerDrawCapExceeded" | "TabLimitExceeded" | "TooManyTabs" | "TabCloseNotAllowed" | "NoCredits" | "NotPendingAdmin" | "InvalidAdmin" | "CapNotRaised" | "WrongAsset" | "TokenNotAllowed" | "TokenAlreadyAdded" | "TooManyTokens";
 
 /**
  * How a closed tab's funds were split.
  */
-export interface TabSettlement { tab_id: number; vault_id: number; provider: ActorId; drawn: bigint; returned_to_vault: bigint; paid_to_provider: bigint; credited_to_provider: bigint }
+export interface TabSettlement { tab_id: number; vault_id: number; asset: Asset; provider: ActorId; drawn: bigint; returned_to_vault: bigint; paid_to_provider: bigint; credited_to_provider: bigint }
 
 export class Mandate {
     private _typeResolver: TypeResolver;
@@ -309,13 +469,13 @@ export class Mandate {
         private _programId: HexString,
         private _routeIdx: number = 0,
     ) {
-        this._typeResolver = new TypeResolver([{"name":"MandateRecord","kind":"struct","fields":[{"name":"per_payment_cap","type":"u128","docs":["The most a single payment can move."]},{"name":"period_cap","type":"u128","docs":["Budget per period."]},{"name":"period_blocks","type":"u32","docs":["Period length in blocks. Rolls over lazily on the next payment."]},{"name":"lifetime_cap","type":"u128","docs":["Most the agent can ever spend under this mandate, across all periods."]},{"name":"expires_at","type":"u32","docs":["Block number from which the agent key stops working."]},{"name":"payees","type":{"kind":"slice","item":"ActorId"},"docs":["Whitelisted payee accounts, sorted, at most [`MAX_PAYEES`]."]},{"name":"period_start","type":"u32","docs":["Block the current period started at."]},{"name":"spent_in_period","type":"u128","docs":["Amount spent in the current period."]},{"name":"spent_total","type":"u128","docs":["Amount spent over the mandate's life."]}],"docs":["What an agent key may spend from one vault."]}, {"name":"MandateStatus","kind":"struct","fields":[{"name":"mandate","type":{"kind":"named","name":"MandateRecord"}},{"name":"remaining_in_period","type":"u128","docs":["What the agent can still spend in the current period, taking a","rollover and the lifetime cap into account, ignoring the vault balance."]},{"name":"remaining_lifetime","type":"u128","docs":["What the agent can still spend over the mandate's life."]},{"name":"period_ends_at","type":"u32","docs":["Block at which the current period ends."]},{"name":"expired","type":"bool"}],"docs":["A mandate as seen by a client: its terms plus how much is left now."]}, {"name":"MandateTerms","kind":"struct","fields":[{"name":"per_payment_cap","type":"u128"},{"name":"period_cap","type":"u128"},{"name":"period_blocks","type":"u32"},{"name":"lifetime_cap","type":"u128"},{"name":"expires_at","type":"u32"},{"name":"payees","type":{"kind":"slice","item":"ActorId"}}],"docs":["Mandate fields the owner chooses when granting."]}, {"name":"RailError","kind":"enum","variants":[{"name":"Paused","fields":[],"entry_id":0,"docs":["The program is paused: new deposits and payments are refused."]},{"name":"VaultNotFound","fields":[],"entry_id":0,"docs":["No vault with this id."]},{"name":"NotVaultOwner","fields":[],"entry_id":0,"docs":["Caller is not the owner of this vault."]},{"name":"ZeroAmount","fields":[],"entry_id":0,"docs":["The call needs a non-zero amount (or attached value)."]},{"name":"VaultCapExceeded","fields":[],"entry_id":0,"docs":["The deposit would take the vault above the beta per-vault cap."]},{"name":"InsufficientBalance","fields":[],"entry_id":0,"docs":["The vault's free balance does not cover the amount."]},{"name":"BelowExistentialDeposit","fields":[],"entry_id":0,"docs":["A value transfer must be zero or at least the existential deposit."]},{"name":"NotAdmin","fields":[],"entry_id":0,"docs":["Caller is not the admin, or the admin role was renounced."]},{"name":"TransferFailed","fields":[],"entry_id":0,"docs":["The runtime refused to send the value."]},{"name":"MandateNotFound","fields":[],"entry_id":0,"docs":["No mandate for this agent on this vault."]},{"name":"MandateExpired","fields":[],"entry_id":0,"docs":["The mandate's `expires_at` block has passed."]},{"name":"InvalidMandate","fields":[],"entry_id":0,"docs":["The mandate terms are malformed: a zero cap or period, an expiry in","the past, a per-payment cap above the period or lifetime cap, or no","payees / too many payees."]},{"name":"PayeeNotAllowed","fields":[],"entry_id":0,"docs":["The payee is not on the mandate's whitelist."]},{"name":"PerPaymentCapExceeded","fields":[],"entry_id":0,"docs":["The amount is above the mandate's per-payment cap."]},{"name":"PeriodBudgetExceeded","fields":[],"entry_id":0,"docs":["The amount does not fit in what is left of the period budget."]},{"name":"DuplicateCallRef","fields":[],"entry_id":0,"docs":["This `call_ref` was already used on this vault (or by this payer)."]},{"name":"OwnerCannotBeAgent","fields":[],"entry_id":0,"docs":["The vault owner cannot also be an agent on their own vault."]},{"name":"UnexpectedValue","fields":[],"entry_id":0,"docs":["Value was attached to a call that does not take value."]},{"name":"Overflow","fields":[],"entry_id":0,"docs":["Arithmetic overflow."]},{"name":"TooManyVaults","fields":[],"entry_id":0,"docs":["The owner already holds the maximum number of vaults."]},{"name":"TooManyAgents","fields":[],"entry_id":0,"docs":["The vault already has the maximum number of agents."]},{"name":"InvalidAgent","fields":[],"entry_id":0,"docs":["The agent is the zero address or the rail program itself."]},{"name":"InvalidPayee","fields":[],"entry_id":0,"docs":["A payee is the zero address or the rail program itself."]},{"name":"LifetimeCapExceeded","fields":[],"entry_id":0,"docs":["The amount does not fit in what is left of the mandate's lifetime cap."]},{"name":"VaultNotEmpty","fields":[],"entry_id":0,"docs":["The vault still holds funds, open tabs or payments in flight."]},{"name":"TabNotFound","fields":[],"entry_id":0,"docs":["No open tab with this id."]},{"name":"NotTabProvider","fields":[],"entry_id":0,"docs":["Only the tab's provider can draw from it."]},{"name":"TabExpired","fields":[],"entry_id":0,"docs":["The tab's `expires_at` block has passed; it can only be closed."]},{"name":"InvalidTab","fields":[],"entry_id":0,"docs":["The tab terms are malformed: a zero limit or per-draw cap, a per-draw","cap above the limit or the mandate's per-payment cap, or an expiry in","the past or after the mandate's."]},{"name":"PerDrawCapExceeded","fields":[],"entry_id":0,"docs":["The draw is above the tab's per-draw cap."]},{"name":"TabLimitExceeded","fields":[],"entry_id":0,"docs":["The draw does not fit in what is left of the tab."]},{"name":"TooManyTabs","fields":[],"entry_id":0,"docs":["The vault already has the maximum number of open tabs."]},{"name":"TabCloseNotAllowed","fields":[],"entry_id":0,"docs":["Only the vault owner, the agent that opened the tab or its provider","can close it before it expires; after that, anyone can."]},{"name":"NoCredits","fields":[],"entry_id":0,"docs":["There are no credits to claim."]},{"name":"NotPendingAdmin","fields":[],"entry_id":0,"docs":["The caller is not the proposed admin."]},{"name":"InvalidAdmin","fields":[],"entry_id":0,"docs":["The proposed admin is the zero address, the rail itself, or the","current admin."]},{"name":"CapNotRaised","fields":[],"entry_id":0,"docs":["The new deposit cap is not above the current one. The cap can only","go up."]}],"docs":["Business errors returned to callers. A call that returns one of these","makes no state change and moves no value."]}, {"name":"TabSettlement","kind":"struct","fields":[{"name":"tab_id","type":"u64"},{"name":"vault_id","type":"u64"},{"name":"provider","type":"ActorId"},{"name":"drawn","type":"u128"},{"name":"returned_to_vault","type":"u128","docs":["Undrawn amount, back in the vault's free balance."]},{"name":"paid_to_provider","type":"u128","docs":["Drawn but unpaid amount paid to the provider in this reply (only","when the provider itself closes and it is at least the existential","deposit)."]},{"name":"credited_to_provider","type":"u128","docs":["Drawn but unpaid amount added to the provider's claimable credits."]}],"docs":["How a closed tab's funds were split."]}]);
+        this._typeResolver = new TypeResolver([{"name":"Asset","kind":"enum","variants":[{"name":"Vara","fields":[],"entry_id":0,"docs":["Native VARA (12 decimals)."]},{"name":"Token","fields":[{"type":"ActorId"}],"entry_id":0,"docs":["A registered VFT token program, such as WUSDT or WUSDC."]}],"docs":["What a vault holds. Every amount on a vault, its mandates, tabs and","receipts is in this asset's smallest unit."]}, {"name":"MandateRecord","kind":"struct","fields":[{"name":"per_payment_cap","type":"u128","docs":["The most a single payment can move."]},{"name":"period_cap","type":"u128","docs":["Budget per period."]},{"name":"period_blocks","type":"u32","docs":["Period length in blocks. Rolls over lazily on the next payment."]},{"name":"lifetime_cap","type":"u128","docs":["Most the agent can ever spend under this mandate, across all periods."]},{"name":"expires_at","type":"u32","docs":["Block number from which the agent key stops working."]},{"name":"payees","type":{"kind":"slice","item":"ActorId"},"docs":["Whitelisted payee accounts, sorted, at most [`MAX_PAYEES`]."]},{"name":"period_start","type":"u32","docs":["Block the current period started at."]},{"name":"spent_in_period","type":"u128","docs":["Amount spent in the current period."]},{"name":"spent_total","type":"u128","docs":["Amount spent over the mandate's life."]}],"docs":["What an agent key may spend from one vault."]}, {"name":"MandateStatus","kind":"struct","fields":[{"name":"mandate","type":{"kind":"named","name":"MandateRecord"}},{"name":"remaining_in_period","type":"u128","docs":["What the agent can still spend in the current period, taking a","rollover and the lifetime cap into account, ignoring the vault balance."]},{"name":"remaining_lifetime","type":"u128","docs":["What the agent can still spend over the mandate's life."]},{"name":"period_ends_at","type":"u32","docs":["Block at which the current period ends."]},{"name":"expired","type":"bool"}],"docs":["A mandate as seen by a client: its terms plus how much is left now."]}, {"name":"MandateTerms","kind":"struct","fields":[{"name":"per_payment_cap","type":"u128"},{"name":"period_cap","type":"u128"},{"name":"period_blocks","type":"u32"},{"name":"lifetime_cap","type":"u128"},{"name":"expires_at","type":"u32"},{"name":"payees","type":{"kind":"slice","item":"ActorId"}}],"docs":["Mandate fields the owner chooses when granting."]}, {"name":"RailError","kind":"enum","variants":[{"name":"Paused","fields":[],"entry_id":0,"docs":["The program is paused: new deposits and payments are refused."]},{"name":"VaultNotFound","fields":[],"entry_id":0,"docs":["No vault with this id."]},{"name":"NotVaultOwner","fields":[],"entry_id":0,"docs":["Caller is not the owner of this vault."]},{"name":"ZeroAmount","fields":[],"entry_id":0,"docs":["The call needs a non-zero amount (or attached value)."]},{"name":"VaultCapExceeded","fields":[],"entry_id":0,"docs":["The deposit would take the vault above the beta per-vault cap."]},{"name":"InsufficientBalance","fields":[],"entry_id":0,"docs":["The vault's free balance does not cover the amount."]},{"name":"BelowExistentialDeposit","fields":[],"entry_id":0,"docs":["A value transfer must be zero or at least the existential deposit."]},{"name":"NotAdmin","fields":[],"entry_id":0,"docs":["Caller is not the admin, or the admin role was renounced."]},{"name":"TransferFailed","fields":[],"entry_id":0,"docs":["The runtime refused to send the value."]},{"name":"MandateNotFound","fields":[],"entry_id":0,"docs":["No mandate for this agent on this vault."]},{"name":"MandateExpired","fields":[],"entry_id":0,"docs":["The mandate's `expires_at` block has passed."]},{"name":"InvalidMandate","fields":[],"entry_id":0,"docs":["The mandate terms are malformed: a zero cap or period, an expiry in","the past, a per-payment cap above the period or lifetime cap, or no","payees / too many payees."]},{"name":"PayeeNotAllowed","fields":[],"entry_id":0,"docs":["The payee is not on the mandate's whitelist."]},{"name":"PerPaymentCapExceeded","fields":[],"entry_id":0,"docs":["The amount is above the mandate's per-payment cap."]},{"name":"PeriodBudgetExceeded","fields":[],"entry_id":0,"docs":["The amount does not fit in what is left of the period budget."]},{"name":"DuplicateCallRef","fields":[],"entry_id":0,"docs":["This `call_ref` was already used on this vault (or by this payer)."]},{"name":"OwnerCannotBeAgent","fields":[],"entry_id":0,"docs":["The vault owner cannot also be an agent on their own vault."]},{"name":"UnexpectedValue","fields":[],"entry_id":0,"docs":["Value was attached to a call that does not take value."]},{"name":"Overflow","fields":[],"entry_id":0,"docs":["Arithmetic overflow."]},{"name":"TooManyVaults","fields":[],"entry_id":0,"docs":["The owner already holds the maximum number of vaults."]},{"name":"TooManyAgents","fields":[],"entry_id":0,"docs":["The vault already has the maximum number of agents."]},{"name":"InvalidAgent","fields":[],"entry_id":0,"docs":["The agent is the zero address or the rail program itself."]},{"name":"InvalidPayee","fields":[],"entry_id":0,"docs":["A payee is the zero address or the rail program itself."]},{"name":"LifetimeCapExceeded","fields":[],"entry_id":0,"docs":["The amount does not fit in what is left of the mandate's lifetime cap."]},{"name":"VaultNotEmpty","fields":[],"entry_id":0,"docs":["The vault still holds funds, open tabs or payments in flight."]},{"name":"TabNotFound","fields":[],"entry_id":0,"docs":["No open tab with this id."]},{"name":"NotTabProvider","fields":[],"entry_id":0,"docs":["Only the tab's provider can draw from it."]},{"name":"TabExpired","fields":[],"entry_id":0,"docs":["The tab's `expires_at` block has passed; it can only be closed."]},{"name":"InvalidTab","fields":[],"entry_id":0,"docs":["The tab terms are malformed: a zero limit or per-draw cap, a per-draw","cap above the limit or the mandate's per-payment cap, or an expiry in","the past or after the mandate's."]},{"name":"PerDrawCapExceeded","fields":[],"entry_id":0,"docs":["The draw is above the tab's per-draw cap."]},{"name":"TabLimitExceeded","fields":[],"entry_id":0,"docs":["The draw does not fit in what is left of the tab."]},{"name":"TooManyTabs","fields":[],"entry_id":0,"docs":["The vault already has the maximum number of open tabs."]},{"name":"TabCloseNotAllowed","fields":[],"entry_id":0,"docs":["Only the vault owner, the agent that opened the tab or its provider","can close it before it expires; after that, anyone can."]},{"name":"NoCredits","fields":[],"entry_id":0,"docs":["There are no credits to claim."]},{"name":"NotPendingAdmin","fields":[],"entry_id":0,"docs":["The caller is not the proposed admin."]},{"name":"InvalidAdmin","fields":[],"entry_id":0,"docs":["The proposed admin is the zero address, the rail itself, or the","current admin."]},{"name":"CapNotRaised","fields":[],"entry_id":0,"docs":["The new deposit cap is not above the current one. The cap can only","go up."]},{"name":"WrongAsset","fields":[],"entry_id":0,"docs":["The call is for a different asset than the vault holds (a VARA call","on a token vault, or the reverse)."]},{"name":"TokenNotAllowed","fields":[],"entry_id":0,"docs":["The token is not in the rail's registry."]},{"name":"TokenAlreadyAdded","fields":[],"entry_id":0,"docs":["The token is already in the registry."]},{"name":"TooManyTokens","fields":[],"entry_id":0,"docs":["The registry already holds the maximum number of tokens."]}],"docs":["Business errors returned to callers. A call that returns one of these","makes no state change and moves no value."]}, {"name":"TabSettlement","kind":"struct","fields":[{"name":"tab_id","type":"u64"},{"name":"vault_id","type":"u64"},{"name":"asset","type":{"kind":"named","name":"Asset"}},{"name":"provider","type":"ActorId"},{"name":"drawn","type":"u128"},{"name":"returned_to_vault","type":"u128","docs":["Undrawn amount, back in the vault's free balance."]},{"name":"paid_to_provider","type":"u128","docs":["Drawn but unpaid amount paid to the provider in this reply (only","when the provider itself closes and it is at least the existential","deposit)."]},{"name":"credited_to_provider","type":"u128","docs":["Drawn but unpaid amount added to the provider's claimable credits."]}],"docs":["How a closed tab's funds were split."]}]);
     }
     private get registry() {
         return this._typeResolver.registry;
     }
     public get interfaceId(): InterfaceId {
-        return InterfaceId.from("0x4edde8050bd6604c");
+        return InterfaceId.from("0xcaec331f5858741b");
     }
     /**
      * Every agent with a mandate on `vault_id`.
@@ -434,6 +594,18 @@ export class Mandate {
 }
 
 /**
+ * What a vault holds. Every amount on a vault, its mandates, tabs and
+ * receipts is in this asset's smallest unit.
+ */
+export type Asset = { /**
+ * Native VARA (12 decimals).
+ */
+Vara: null } | { /**
+ * A registered VFT token program, such as WUSDT or WUSDC.
+ */
+Token: ActorId };
+
+/**
  * What happened to a payment once the rail has heard back from the payee.
  */
 export type PayOutcome = { /**
@@ -444,18 +616,23 @@ Paid: Receipt } | { /**
  * vault and the mandate budget. `pay_direct`: the amount is back with
  * the payer, in the reply. The `call_ref` can be used again.
  */
-Bounced: { amount: bigint } };
+Bounced: { amount: bigint } } | { /**
+ * The reply has not arrived yet. The rail settles the payment the
+ * moment it does; check `receipt_for` / `direct_receipt_for` later. The
+ * `call_ref` stays used until then.
+ */
+Pending: null };
 
 /**
  * Business errors returned to callers. A call that returns one of these
  * makes no state change and moves no value.
  */
-export type RailError = "Paused" | "VaultNotFound" | "NotVaultOwner" | "ZeroAmount" | "VaultCapExceeded" | "InsufficientBalance" | "BelowExistentialDeposit" | "NotAdmin" | "TransferFailed" | "MandateNotFound" | "MandateExpired" | "InvalidMandate" | "PayeeNotAllowed" | "PerPaymentCapExceeded" | "PeriodBudgetExceeded" | "DuplicateCallRef" | "OwnerCannotBeAgent" | "UnexpectedValue" | "Overflow" | "TooManyVaults" | "TooManyAgents" | "InvalidAgent" | "InvalidPayee" | "LifetimeCapExceeded" | "VaultNotEmpty" | "TabNotFound" | "NotTabProvider" | "TabExpired" | "InvalidTab" | "PerDrawCapExceeded" | "TabLimitExceeded" | "TooManyTabs" | "TabCloseNotAllowed" | "NoCredits" | "NotPendingAdmin" | "InvalidAdmin" | "CapNotRaised";
+export type RailError = "Paused" | "VaultNotFound" | "NotVaultOwner" | "ZeroAmount" | "VaultCapExceeded" | "InsufficientBalance" | "BelowExistentialDeposit" | "NotAdmin" | "TransferFailed" | "MandateNotFound" | "MandateExpired" | "InvalidMandate" | "PayeeNotAllowed" | "PerPaymentCapExceeded" | "PeriodBudgetExceeded" | "DuplicateCallRef" | "OwnerCannotBeAgent" | "UnexpectedValue" | "Overflow" | "TooManyVaults" | "TooManyAgents" | "InvalidAgent" | "InvalidPayee" | "LifetimeCapExceeded" | "VaultNotEmpty" | "TabNotFound" | "NotTabProvider" | "TabExpired" | "InvalidTab" | "PerDrawCapExceeded" | "TabLimitExceeded" | "TooManyTabs" | "TabCloseNotAllowed" | "NoCredits" | "NotPendingAdmin" | "InvalidAdmin" | "CapNotRaised" | "WrongAsset" | "TokenNotAllowed" | "TokenAlreadyAdded" | "TooManyTokens";
 
 /**
  * The record of one payment. Mirrored by the `Paid` / `Drawn` events.
  */
-export interface Receipt { id: number; kind: ReceiptKind; vault_id: number | null; tab_id: number | null; agent: ActorId; payee: ActorId; amount: bigint; call_ref: H256; block: number }
+export interface Receipt { id: number; kind: ReceiptKind; asset: Asset; vault_id: number | null; tab_id: number | null; agent: ActorId; payee: ActorId; amount: bigint; call_ref: H256; block: number }
 
 export type ReceiptKind = "Pay" | "Direct" | "Draw";
 
@@ -466,13 +643,13 @@ export class Pay {
         private _programId: HexString,
         private _routeIdx: number = 0,
     ) {
-        this._typeResolver = new TypeResolver([{"name":"PayOutcome","kind":"enum","variants":[{"name":"Paid","fields":[{"type":{"kind":"named","name":"Receipt"}}],"entry_id":0,"docs":["Delivered; here is the receipt."]},{"name":"Bounced","fields":[{"name":"amount","type":"u128"}],"entry_id":0,"docs":["The payee did not accept the value. `pay`: the amount is back in the","vault and the mandate budget. `pay_direct`: the amount is back with","the payer, in the reply. The `call_ref` can be used again."]}],"docs":["What happened to a payment once the rail has heard back from the payee."]}, {"name":"RailError","kind":"enum","variants":[{"name":"Paused","fields":[],"entry_id":0,"docs":["The program is paused: new deposits and payments are refused."]},{"name":"VaultNotFound","fields":[],"entry_id":0,"docs":["No vault with this id."]},{"name":"NotVaultOwner","fields":[],"entry_id":0,"docs":["Caller is not the owner of this vault."]},{"name":"ZeroAmount","fields":[],"entry_id":0,"docs":["The call needs a non-zero amount (or attached value)."]},{"name":"VaultCapExceeded","fields":[],"entry_id":0,"docs":["The deposit would take the vault above the beta per-vault cap."]},{"name":"InsufficientBalance","fields":[],"entry_id":0,"docs":["The vault's free balance does not cover the amount."]},{"name":"BelowExistentialDeposit","fields":[],"entry_id":0,"docs":["A value transfer must be zero or at least the existential deposit."]},{"name":"NotAdmin","fields":[],"entry_id":0,"docs":["Caller is not the admin, or the admin role was renounced."]},{"name":"TransferFailed","fields":[],"entry_id":0,"docs":["The runtime refused to send the value."]},{"name":"MandateNotFound","fields":[],"entry_id":0,"docs":["No mandate for this agent on this vault."]},{"name":"MandateExpired","fields":[],"entry_id":0,"docs":["The mandate's `expires_at` block has passed."]},{"name":"InvalidMandate","fields":[],"entry_id":0,"docs":["The mandate terms are malformed: a zero cap or period, an expiry in","the past, a per-payment cap above the period or lifetime cap, or no","payees / too many payees."]},{"name":"PayeeNotAllowed","fields":[],"entry_id":0,"docs":["The payee is not on the mandate's whitelist."]},{"name":"PerPaymentCapExceeded","fields":[],"entry_id":0,"docs":["The amount is above the mandate's per-payment cap."]},{"name":"PeriodBudgetExceeded","fields":[],"entry_id":0,"docs":["The amount does not fit in what is left of the period budget."]},{"name":"DuplicateCallRef","fields":[],"entry_id":0,"docs":["This `call_ref` was already used on this vault (or by this payer)."]},{"name":"OwnerCannotBeAgent","fields":[],"entry_id":0,"docs":["The vault owner cannot also be an agent on their own vault."]},{"name":"UnexpectedValue","fields":[],"entry_id":0,"docs":["Value was attached to a call that does not take value."]},{"name":"Overflow","fields":[],"entry_id":0,"docs":["Arithmetic overflow."]},{"name":"TooManyVaults","fields":[],"entry_id":0,"docs":["The owner already holds the maximum number of vaults."]},{"name":"TooManyAgents","fields":[],"entry_id":0,"docs":["The vault already has the maximum number of agents."]},{"name":"InvalidAgent","fields":[],"entry_id":0,"docs":["The agent is the zero address or the rail program itself."]},{"name":"InvalidPayee","fields":[],"entry_id":0,"docs":["A payee is the zero address or the rail program itself."]},{"name":"LifetimeCapExceeded","fields":[],"entry_id":0,"docs":["The amount does not fit in what is left of the mandate's lifetime cap."]},{"name":"VaultNotEmpty","fields":[],"entry_id":0,"docs":["The vault still holds funds, open tabs or payments in flight."]},{"name":"TabNotFound","fields":[],"entry_id":0,"docs":["No open tab with this id."]},{"name":"NotTabProvider","fields":[],"entry_id":0,"docs":["Only the tab's provider can draw from it."]},{"name":"TabExpired","fields":[],"entry_id":0,"docs":["The tab's `expires_at` block has passed; it can only be closed."]},{"name":"InvalidTab","fields":[],"entry_id":0,"docs":["The tab terms are malformed: a zero limit or per-draw cap, a per-draw","cap above the limit or the mandate's per-payment cap, or an expiry in","the past or after the mandate's."]},{"name":"PerDrawCapExceeded","fields":[],"entry_id":0,"docs":["The draw is above the tab's per-draw cap."]},{"name":"TabLimitExceeded","fields":[],"entry_id":0,"docs":["The draw does not fit in what is left of the tab."]},{"name":"TooManyTabs","fields":[],"entry_id":0,"docs":["The vault already has the maximum number of open tabs."]},{"name":"TabCloseNotAllowed","fields":[],"entry_id":0,"docs":["Only the vault owner, the agent that opened the tab or its provider","can close it before it expires; after that, anyone can."]},{"name":"NoCredits","fields":[],"entry_id":0,"docs":["There are no credits to claim."]},{"name":"NotPendingAdmin","fields":[],"entry_id":0,"docs":["The caller is not the proposed admin."]},{"name":"InvalidAdmin","fields":[],"entry_id":0,"docs":["The proposed admin is the zero address, the rail itself, or the","current admin."]},{"name":"CapNotRaised","fields":[],"entry_id":0,"docs":["The new deposit cap is not above the current one. The cap can only","go up."]}],"docs":["Business errors returned to callers. A call that returns one of these","makes no state change and moves no value."]}, {"name":"Receipt","kind":"struct","fields":[{"name":"id","type":"u64"},{"name":"kind","type":{"kind":"named","name":"ReceiptKind"}},{"name":"vault_id","type":{"kind":"named","name":"Option","generics":["u64"]},"docs":["`None` for `pay_direct`."]},{"name":"tab_id","type":{"kind":"named","name":"Option","generics":["u64"]},"docs":["`Some` for tab draws."]},{"name":"agent","type":"ActorId","docs":["Who signed the payment: agent key, direct payer, or the provider for draws."]},{"name":"payee","type":"ActorId"},{"name":"amount","type":"u128"},{"name":"call_ref","type":"H256"},{"name":"block","type":"u32"}],"docs":["The record of one payment. Mirrored by the `Paid` / `Drawn` events."]}, {"name":"ReceiptKind","kind":"enum","variants":[{"name":"Pay","fields":[],"entry_id":0,"docs":["`pay` from a vault by an agent key."]},{"name":"Direct","fields":[],"entry_id":0,"docs":["`pay_direct` with attached value, no vault."]},{"name":"Draw","fields":[],"entry_id":0,"docs":["`draw` from a tab by a provider."]}]}]);
+        this._typeResolver = new TypeResolver([{"name":"Asset","kind":"enum","variants":[{"name":"Vara","fields":[],"entry_id":0,"docs":["Native VARA (12 decimals)."]},{"name":"Token","fields":[{"type":"ActorId"}],"entry_id":0,"docs":["A registered VFT token program, such as WUSDT or WUSDC."]}],"docs":["What a vault holds. Every amount on a vault, its mandates, tabs and","receipts is in this asset's smallest unit."]}, {"name":"PayOutcome","kind":"enum","variants":[{"name":"Paid","fields":[{"type":{"kind":"named","name":"Receipt"}}],"entry_id":0,"docs":["Delivered; here is the receipt."]},{"name":"Bounced","fields":[{"name":"amount","type":"u128"}],"entry_id":0,"docs":["The payee did not accept the value. `pay`: the amount is back in the","vault and the mandate budget. `pay_direct`: the amount is back with","the payer, in the reply. The `call_ref` can be used again."]},{"name":"Pending","fields":[],"entry_id":0,"docs":["The reply has not arrived yet. The rail settles the payment the","moment it does; check `receipt_for` / `direct_receipt_for` later. The","`call_ref` stays used until then."]}],"docs":["What happened to a payment once the rail has heard back from the payee."]}, {"name":"RailError","kind":"enum","variants":[{"name":"Paused","fields":[],"entry_id":0,"docs":["The program is paused: new deposits and payments are refused."]},{"name":"VaultNotFound","fields":[],"entry_id":0,"docs":["No vault with this id."]},{"name":"NotVaultOwner","fields":[],"entry_id":0,"docs":["Caller is not the owner of this vault."]},{"name":"ZeroAmount","fields":[],"entry_id":0,"docs":["The call needs a non-zero amount (or attached value)."]},{"name":"VaultCapExceeded","fields":[],"entry_id":0,"docs":["The deposit would take the vault above the beta per-vault cap."]},{"name":"InsufficientBalance","fields":[],"entry_id":0,"docs":["The vault's free balance does not cover the amount."]},{"name":"BelowExistentialDeposit","fields":[],"entry_id":0,"docs":["A value transfer must be zero or at least the existential deposit."]},{"name":"NotAdmin","fields":[],"entry_id":0,"docs":["Caller is not the admin, or the admin role was renounced."]},{"name":"TransferFailed","fields":[],"entry_id":0,"docs":["The runtime refused to send the value."]},{"name":"MandateNotFound","fields":[],"entry_id":0,"docs":["No mandate for this agent on this vault."]},{"name":"MandateExpired","fields":[],"entry_id":0,"docs":["The mandate's `expires_at` block has passed."]},{"name":"InvalidMandate","fields":[],"entry_id":0,"docs":["The mandate terms are malformed: a zero cap or period, an expiry in","the past, a per-payment cap above the period or lifetime cap, or no","payees / too many payees."]},{"name":"PayeeNotAllowed","fields":[],"entry_id":0,"docs":["The payee is not on the mandate's whitelist."]},{"name":"PerPaymentCapExceeded","fields":[],"entry_id":0,"docs":["The amount is above the mandate's per-payment cap."]},{"name":"PeriodBudgetExceeded","fields":[],"entry_id":0,"docs":["The amount does not fit in what is left of the period budget."]},{"name":"DuplicateCallRef","fields":[],"entry_id":0,"docs":["This `call_ref` was already used on this vault (or by this payer)."]},{"name":"OwnerCannotBeAgent","fields":[],"entry_id":0,"docs":["The vault owner cannot also be an agent on their own vault."]},{"name":"UnexpectedValue","fields":[],"entry_id":0,"docs":["Value was attached to a call that does not take value."]},{"name":"Overflow","fields":[],"entry_id":0,"docs":["Arithmetic overflow."]},{"name":"TooManyVaults","fields":[],"entry_id":0,"docs":["The owner already holds the maximum number of vaults."]},{"name":"TooManyAgents","fields":[],"entry_id":0,"docs":["The vault already has the maximum number of agents."]},{"name":"InvalidAgent","fields":[],"entry_id":0,"docs":["The agent is the zero address or the rail program itself."]},{"name":"InvalidPayee","fields":[],"entry_id":0,"docs":["A payee is the zero address or the rail program itself."]},{"name":"LifetimeCapExceeded","fields":[],"entry_id":0,"docs":["The amount does not fit in what is left of the mandate's lifetime cap."]},{"name":"VaultNotEmpty","fields":[],"entry_id":0,"docs":["The vault still holds funds, open tabs or payments in flight."]},{"name":"TabNotFound","fields":[],"entry_id":0,"docs":["No open tab with this id."]},{"name":"NotTabProvider","fields":[],"entry_id":0,"docs":["Only the tab's provider can draw from it."]},{"name":"TabExpired","fields":[],"entry_id":0,"docs":["The tab's `expires_at` block has passed; it can only be closed."]},{"name":"InvalidTab","fields":[],"entry_id":0,"docs":["The tab terms are malformed: a zero limit or per-draw cap, a per-draw","cap above the limit or the mandate's per-payment cap, or an expiry in","the past or after the mandate's."]},{"name":"PerDrawCapExceeded","fields":[],"entry_id":0,"docs":["The draw is above the tab's per-draw cap."]},{"name":"TabLimitExceeded","fields":[],"entry_id":0,"docs":["The draw does not fit in what is left of the tab."]},{"name":"TooManyTabs","fields":[],"entry_id":0,"docs":["The vault already has the maximum number of open tabs."]},{"name":"TabCloseNotAllowed","fields":[],"entry_id":0,"docs":["Only the vault owner, the agent that opened the tab or its provider","can close it before it expires; after that, anyone can."]},{"name":"NoCredits","fields":[],"entry_id":0,"docs":["There are no credits to claim."]},{"name":"NotPendingAdmin","fields":[],"entry_id":0,"docs":["The caller is not the proposed admin."]},{"name":"InvalidAdmin","fields":[],"entry_id":0,"docs":["The proposed admin is the zero address, the rail itself, or the","current admin."]},{"name":"CapNotRaised","fields":[],"entry_id":0,"docs":["The new deposit cap is not above the current one. The cap can only","go up."]},{"name":"WrongAsset","fields":[],"entry_id":0,"docs":["The call is for a different asset than the vault holds (a VARA call","on a token vault, or the reverse)."]},{"name":"TokenNotAllowed","fields":[],"entry_id":0,"docs":["The token is not in the rail's registry."]},{"name":"TokenAlreadyAdded","fields":[],"entry_id":0,"docs":["The token is already in the registry."]},{"name":"TooManyTokens","fields":[],"entry_id":0,"docs":["The registry already holds the maximum number of tokens."]}],"docs":["Business errors returned to callers. A call that returns one of these","makes no state change and moves no value."]}, {"name":"Receipt","kind":"struct","fields":[{"name":"id","type":"u64"},{"name":"kind","type":{"kind":"named","name":"ReceiptKind"}},{"name":"asset","type":{"kind":"named","name":"Asset"},"docs":["What was paid. A provider must check this as well as the amount."]},{"name":"vault_id","type":{"kind":"named","name":"Option","generics":["u64"]},"docs":["`None` for `pay_direct`."]},{"name":"tab_id","type":{"kind":"named","name":"Option","generics":["u64"]},"docs":["`Some` for tab draws."]},{"name":"agent","type":"ActorId","docs":["Who signed the payment: agent key, direct payer, or the provider for draws."]},{"name":"payee","type":"ActorId"},{"name":"amount","type":"u128"},{"name":"call_ref","type":"H256"},{"name":"block","type":"u32"}],"docs":["The record of one payment. Mirrored by the `Paid` / `Drawn` events."]}, {"name":"ReceiptKind","kind":"enum","variants":[{"name":"Pay","fields":[],"entry_id":0,"docs":["`pay` from a vault by an agent key."]},{"name":"Direct","fields":[],"entry_id":0,"docs":["`pay_direct` with attached value, no vault."]},{"name":"Draw","fields":[],"entry_id":0,"docs":["`draw` from a tab by a provider."]}]}]);
     }
     private get registry() {
         return this._typeResolver.registry;
     }
     public get interfaceId(): InterfaceId {
-        return InterfaceId.from("0xcde1e474216028d6");
+        return InterfaceId.from("0x7eb8c7ab38089962");
     }
     /**
      * The retained `pay_direct` receipt from `payer` for `call_ref`.
@@ -494,8 +671,11 @@ export class Pay {
      * holding a mandate on the vault.
      * 
      * Errors are returned before any value moves. Once sent, the call
-     * returns `Paid` with the receipt, or `Bounced` if the payee did not
-     * accept the value, in which case everything is credited back.
+     * returns `Paid` with the receipt, or `Bounced` if the payee (or the
+     * token) did not accept it, in which case everything is credited back.
+     * The books are settled in the reply hook, so they are right even if
+     * this call runs out of gas after sending; `Pending` means the reply
+     * has not arrived yet and is settled the moment it does.
      */
     public pay(vault_id: number, payee: ActorId, amount: bigint, call_ref: H256): TransactionBuilderWithHeader<{ ok: PayOutcome } | { err: RailError }> {
         return new TransactionBuilderWithHeader<{ ok: PayOutcome } | { err: RailError }>(
@@ -513,7 +693,8 @@ export class Pay {
     /**
      * Forwards the attached VARA to `payee` and records a receipt. No vault
      * needed: this is how agent programs pay with a single message. If the
-     * payee does not accept the value it is returned in the reply.
+     * payee does not accept the value it is returned in the reply; if this
+     * call cannot finish, it waits in the payer's credits (`claim_credits`).
      */
     public payDirect(payee: ActorId, call_ref: H256): TransactionBuilderWithHeader<{ ok: PayOutcome } | { err: RailError }> {
         return new TransactionBuilderWithHeader<{ ok: PayOutcome } | { err: RailError }>(
@@ -529,6 +710,26 @@ export class Pay {
     }
 
     /**
+     * Moves `amount` of a registered `token` from the caller straight to
+     * `payee` and records a receipt. No vault needed. The caller first
+     * approves the rail for at least `amount` with the token's
+     * `Vft/Approve`. If the token refuses, nothing moved and the result is
+     * `Bounced`; the `call_ref` can be used again.
+     */
+    public payDirectToken(token: ActorId, payee: ActorId, amount: bigint, call_ref: H256): TransactionBuilderWithHeader<{ ok: PayOutcome } | { err: RailError }> {
+        return new TransactionBuilderWithHeader<{ ok: PayOutcome } | { err: RailError }>(
+            this._api,
+            this.registry,
+            "send_message",
+            SailsMessageHeader.v1(this.interfaceId, 3, this._routeIdx),
+            [token, payee, amount, call_ref],
+            this._typeResolver.getTypeDeclString({"kind":"tuple","types":["ActorId", "ActorId", "u128", "H256"]}),
+            this._typeResolver.getTypeDeclString({"kind":"named","name":"PayOutcome"}),
+            this._programId,
+        );
+    }
+
+    /**
      * The retained receipt for `call_ref` on `vault_id`, if any.
      * Lets a provider program confirm a payment with a query.
      */
@@ -537,7 +738,7 @@ export class Pay {
             this._api,
             this.registry,
             this._programId,
-            SailsMessageHeader.v1(this.interfaceId, 3, this._routeIdx),
+            SailsMessageHeader.v1(this.interfaceId, 4, this._routeIdx),
             [vault_id, call_ref],
             this._typeResolver.getTypeDeclString({"kind":"tuple","types":["u64", "H256"]}),
             this._typeResolver.getTypeDeclString({"kind":"named","name":"Option","generics":[{"kind":"named","name":"Receipt"}]}),
@@ -553,7 +754,7 @@ export class Pay {
             this._api,
             this.registry,
             this._programId,
-            SailsMessageHeader.v1(this.interfaceId, 4, this._routeIdx),
+            SailsMessageHeader.v1(this.interfaceId, 5, this._routeIdx),
             [vault_id, limit],
             this._typeResolver.getTypeDeclString({"kind":"tuple","types":["u64", "u32"]}),
             this._typeResolver.getTypeDeclString({"kind":"slice","item":{"kind":"named","name":"Receipt"}}),
@@ -598,20 +799,46 @@ export class Pay {
 }
 
 /**
+ * What a vault holds. Every amount on a vault, its mandates, tabs and
+ * receipts is in this asset's smallest unit.
+ */
+export type Asset = { /**
+ * Native VARA (12 decimals).
+ */
+Vara: null } | { /**
+ * A registered VFT token program, such as WUSDT or WUSDC.
+ */
+Token: ActorId };
+
+/**
+ * What `claim_token_credits` did.
+ */
+export type ClaimOutcome = { /**
+ * The credits were sent to the provider.
+ */
+Claimed: { amount: bigint } } | { /**
+ * The token refused; the credits are still the provider's to claim.
+ */
+Failed: { amount: bigint } } | { /**
+ * The token has not answered yet; the rail settles it when it does.
+ */
+Pending: null };
+
+/**
  * The result of one draw.
  */
-export interface DrawOutcome { receipt: Receipt; paid_out: bigint; unsettled: bigint; remaining: bigint }
+export interface DrawOutcome { receipt: Receipt; paid_out: bigint; credited: bigint; unsettled: bigint; remaining: bigint }
 
 /**
  * Business errors returned to callers. A call that returns one of these
  * makes no state change and moves no value.
  */
-export type RailError = "Paused" | "VaultNotFound" | "NotVaultOwner" | "ZeroAmount" | "VaultCapExceeded" | "InsufficientBalance" | "BelowExistentialDeposit" | "NotAdmin" | "TransferFailed" | "MandateNotFound" | "MandateExpired" | "InvalidMandate" | "PayeeNotAllowed" | "PerPaymentCapExceeded" | "PeriodBudgetExceeded" | "DuplicateCallRef" | "OwnerCannotBeAgent" | "UnexpectedValue" | "Overflow" | "TooManyVaults" | "TooManyAgents" | "InvalidAgent" | "InvalidPayee" | "LifetimeCapExceeded" | "VaultNotEmpty" | "TabNotFound" | "NotTabProvider" | "TabExpired" | "InvalidTab" | "PerDrawCapExceeded" | "TabLimitExceeded" | "TooManyTabs" | "TabCloseNotAllowed" | "NoCredits" | "NotPendingAdmin" | "InvalidAdmin" | "CapNotRaised";
+export type RailError = "Paused" | "VaultNotFound" | "NotVaultOwner" | "ZeroAmount" | "VaultCapExceeded" | "InsufficientBalance" | "BelowExistentialDeposit" | "NotAdmin" | "TransferFailed" | "MandateNotFound" | "MandateExpired" | "InvalidMandate" | "PayeeNotAllowed" | "PerPaymentCapExceeded" | "PeriodBudgetExceeded" | "DuplicateCallRef" | "OwnerCannotBeAgent" | "UnexpectedValue" | "Overflow" | "TooManyVaults" | "TooManyAgents" | "InvalidAgent" | "InvalidPayee" | "LifetimeCapExceeded" | "VaultNotEmpty" | "TabNotFound" | "NotTabProvider" | "TabExpired" | "InvalidTab" | "PerDrawCapExceeded" | "TabLimitExceeded" | "TooManyTabs" | "TabCloseNotAllowed" | "NoCredits" | "NotPendingAdmin" | "InvalidAdmin" | "CapNotRaised" | "WrongAsset" | "TokenNotAllowed" | "TokenAlreadyAdded" | "TooManyTokens";
 
 /**
  * The record of one payment. Mirrored by the `Paid` / `Drawn` events.
  */
-export interface Receipt { id: number; kind: ReceiptKind; vault_id: number | null; tab_id: number | null; agent: ActorId; payee: ActorId; amount: bigint; call_ref: H256; block: number }
+export interface Receipt { id: number; kind: ReceiptKind; asset: Asset; vault_id: number | null; tab_id: number | null; agent: ActorId; payee: ActorId; amount: bigint; call_ref: H256; block: number }
 
 export type ReceiptKind = "Pay" | "Direct" | "Draw";
 
@@ -619,12 +846,12 @@ export type ReceiptKind = "Pay" | "Direct" | "Draw";
  * A metered tab: an amount reserved from a vault that one provider may
  * draw from, call by call.
  */
-export interface TabInfo { vault_id: number; opener: ActorId; provider: ActorId; limit: bigint; per_draw_cap: bigint; drawn: bigint; paid: bigint; opened_at: number; expires_at: number; auto_close: boolean }
+export interface TabInfo { vault_id: number; asset: Asset; opener: ActorId; provider: ActorId; limit: bigint; per_draw_cap: bigint; drawn: bigint; paid: bigint; opened_at: number; expires_at: number; auto_close: boolean }
 
 /**
  * How a closed tab's funds were split.
  */
-export interface TabSettlement { tab_id: number; vault_id: number; provider: ActorId; drawn: bigint; returned_to_vault: bigint; paid_to_provider: bigint; credited_to_provider: bigint }
+export interface TabSettlement { tab_id: number; vault_id: number; asset: Asset; provider: ActorId; drawn: bigint; returned_to_vault: bigint; paid_to_provider: bigint; credited_to_provider: bigint }
 
 export class Tab {
     private _typeResolver: TypeResolver;
@@ -633,16 +860,16 @@ export class Tab {
         private _programId: HexString,
         private _routeIdx: number = 0,
     ) {
-        this._typeResolver = new TypeResolver([{"name":"DrawOutcome","kind":"struct","fields":[{"name":"receipt","type":{"kind":"named","name":"Receipt"}},{"name":"paid_out","type":"u128","docs":["Paid to the provider in this reply."]},{"name":"unsettled","type":"u128","docs":["Drawn but not yet paid, waiting to reach the existential deposit."]},{"name":"remaining","type":"u128","docs":["What can still be drawn from the tab."]}],"docs":["The result of one draw."]}, {"name":"RailError","kind":"enum","variants":[{"name":"Paused","fields":[],"entry_id":0,"docs":["The program is paused: new deposits and payments are refused."]},{"name":"VaultNotFound","fields":[],"entry_id":0,"docs":["No vault with this id."]},{"name":"NotVaultOwner","fields":[],"entry_id":0,"docs":["Caller is not the owner of this vault."]},{"name":"ZeroAmount","fields":[],"entry_id":0,"docs":["The call needs a non-zero amount (or attached value)."]},{"name":"VaultCapExceeded","fields":[],"entry_id":0,"docs":["The deposit would take the vault above the beta per-vault cap."]},{"name":"InsufficientBalance","fields":[],"entry_id":0,"docs":["The vault's free balance does not cover the amount."]},{"name":"BelowExistentialDeposit","fields":[],"entry_id":0,"docs":["A value transfer must be zero or at least the existential deposit."]},{"name":"NotAdmin","fields":[],"entry_id":0,"docs":["Caller is not the admin, or the admin role was renounced."]},{"name":"TransferFailed","fields":[],"entry_id":0,"docs":["The runtime refused to send the value."]},{"name":"MandateNotFound","fields":[],"entry_id":0,"docs":["No mandate for this agent on this vault."]},{"name":"MandateExpired","fields":[],"entry_id":0,"docs":["The mandate's `expires_at` block has passed."]},{"name":"InvalidMandate","fields":[],"entry_id":0,"docs":["The mandate terms are malformed: a zero cap or period, an expiry in","the past, a per-payment cap above the period or lifetime cap, or no","payees / too many payees."]},{"name":"PayeeNotAllowed","fields":[],"entry_id":0,"docs":["The payee is not on the mandate's whitelist."]},{"name":"PerPaymentCapExceeded","fields":[],"entry_id":0,"docs":["The amount is above the mandate's per-payment cap."]},{"name":"PeriodBudgetExceeded","fields":[],"entry_id":0,"docs":["The amount does not fit in what is left of the period budget."]},{"name":"DuplicateCallRef","fields":[],"entry_id":0,"docs":["This `call_ref` was already used on this vault (or by this payer)."]},{"name":"OwnerCannotBeAgent","fields":[],"entry_id":0,"docs":["The vault owner cannot also be an agent on their own vault."]},{"name":"UnexpectedValue","fields":[],"entry_id":0,"docs":["Value was attached to a call that does not take value."]},{"name":"Overflow","fields":[],"entry_id":0,"docs":["Arithmetic overflow."]},{"name":"TooManyVaults","fields":[],"entry_id":0,"docs":["The owner already holds the maximum number of vaults."]},{"name":"TooManyAgents","fields":[],"entry_id":0,"docs":["The vault already has the maximum number of agents."]},{"name":"InvalidAgent","fields":[],"entry_id":0,"docs":["The agent is the zero address or the rail program itself."]},{"name":"InvalidPayee","fields":[],"entry_id":0,"docs":["A payee is the zero address or the rail program itself."]},{"name":"LifetimeCapExceeded","fields":[],"entry_id":0,"docs":["The amount does not fit in what is left of the mandate's lifetime cap."]},{"name":"VaultNotEmpty","fields":[],"entry_id":0,"docs":["The vault still holds funds, open tabs or payments in flight."]},{"name":"TabNotFound","fields":[],"entry_id":0,"docs":["No open tab with this id."]},{"name":"NotTabProvider","fields":[],"entry_id":0,"docs":["Only the tab's provider can draw from it."]},{"name":"TabExpired","fields":[],"entry_id":0,"docs":["The tab's `expires_at` block has passed; it can only be closed."]},{"name":"InvalidTab","fields":[],"entry_id":0,"docs":["The tab terms are malformed: a zero limit or per-draw cap, a per-draw","cap above the limit or the mandate's per-payment cap, or an expiry in","the past or after the mandate's."]},{"name":"PerDrawCapExceeded","fields":[],"entry_id":0,"docs":["The draw is above the tab's per-draw cap."]},{"name":"TabLimitExceeded","fields":[],"entry_id":0,"docs":["The draw does not fit in what is left of the tab."]},{"name":"TooManyTabs","fields":[],"entry_id":0,"docs":["The vault already has the maximum number of open tabs."]},{"name":"TabCloseNotAllowed","fields":[],"entry_id":0,"docs":["Only the vault owner, the agent that opened the tab or its provider","can close it before it expires; after that, anyone can."]},{"name":"NoCredits","fields":[],"entry_id":0,"docs":["There are no credits to claim."]},{"name":"NotPendingAdmin","fields":[],"entry_id":0,"docs":["The caller is not the proposed admin."]},{"name":"InvalidAdmin","fields":[],"entry_id":0,"docs":["The proposed admin is the zero address, the rail itself, or the","current admin."]},{"name":"CapNotRaised","fields":[],"entry_id":0,"docs":["The new deposit cap is not above the current one. The cap can only","go up."]}],"docs":["Business errors returned to callers. A call that returns one of these","makes no state change and moves no value."]}, {"name":"Receipt","kind":"struct","fields":[{"name":"id","type":"u64"},{"name":"kind","type":{"kind":"named","name":"ReceiptKind"}},{"name":"vault_id","type":{"kind":"named","name":"Option","generics":["u64"]},"docs":["`None` for `pay_direct`."]},{"name":"tab_id","type":{"kind":"named","name":"Option","generics":["u64"]},"docs":["`Some` for tab draws."]},{"name":"agent","type":"ActorId","docs":["Who signed the payment: agent key, direct payer, or the provider for draws."]},{"name":"payee","type":"ActorId"},{"name":"amount","type":"u128"},{"name":"call_ref","type":"H256"},{"name":"block","type":"u32"}],"docs":["The record of one payment. Mirrored by the `Paid` / `Drawn` events."]}, {"name":"ReceiptKind","kind":"enum","variants":[{"name":"Pay","fields":[],"entry_id":0,"docs":["`pay` from a vault by an agent key."]},{"name":"Direct","fields":[],"entry_id":0,"docs":["`pay_direct` with attached value, no vault."]},{"name":"Draw","fields":[],"entry_id":0,"docs":["`draw` from a tab by a provider."]}]}, {"name":"TabInfo","kind":"struct","fields":[{"name":"vault_id","type":"u64"},{"name":"opener","type":"ActorId","docs":["The vault owner or the agent key that opened it."]},{"name":"provider","type":"ActorId"},{"name":"limit","type":"u128","docs":["Most the provider can draw in total."]},{"name":"per_draw_cap","type":"u128","docs":["Most a single draw can take."]},{"name":"drawn","type":"u128","docs":["Total drawn so far."]},{"name":"paid","type":"u128","docs":["Total paid out to the provider so far. `drawn - paid` is drawn but","not yet paid: it is paid once it reaches the existential deposit."]},{"name":"opened_at","type":"u32"},{"name":"expires_at","type":"u32","docs":["Block from which draws are refused and anyone can close the tab."]},{"name":"auto_close","type":"bool","docs":["Whether a delayed message will close the tab at `expires_at`. If not","(the opener did not attach enough gas), anyone can close it then."]}],"docs":["A metered tab: an amount reserved from a vault that one provider may","draw from, call by call."]}, {"name":"TabSettlement","kind":"struct","fields":[{"name":"tab_id","type":"u64"},{"name":"vault_id","type":"u64"},{"name":"provider","type":"ActorId"},{"name":"drawn","type":"u128"},{"name":"returned_to_vault","type":"u128","docs":["Undrawn amount, back in the vault's free balance."]},{"name":"paid_to_provider","type":"u128","docs":["Drawn but unpaid amount paid to the provider in this reply (only","when the provider itself closes and it is at least the existential","deposit)."]},{"name":"credited_to_provider","type":"u128","docs":["Drawn but unpaid amount added to the provider's claimable credits."]}],"docs":["How a closed tab's funds were split."]}]);
+        this._typeResolver = new TypeResolver([{"name":"Asset","kind":"enum","variants":[{"name":"Vara","fields":[],"entry_id":0,"docs":["Native VARA (12 decimals)."]},{"name":"Token","fields":[{"type":"ActorId"}],"entry_id":0,"docs":["A registered VFT token program, such as WUSDT or WUSDC."]}],"docs":["What a vault holds. Every amount on a vault, its mandates, tabs and","receipts is in this asset's smallest unit."]}, {"name":"ClaimOutcome","kind":"enum","variants":[{"name":"Claimed","fields":[{"name":"amount","type":"u128"}],"entry_id":0,"docs":["The credits were sent to the provider."]},{"name":"Failed","fields":[{"name":"amount","type":"u128"}],"entry_id":0,"docs":["The token refused; the credits are still the provider's to claim."]},{"name":"Pending","fields":[],"entry_id":0,"docs":["The token has not answered yet; the rail settles it when it does."]}],"docs":["What `claim_token_credits` did."]}, {"name":"DrawOutcome","kind":"struct","fields":[{"name":"receipt","type":{"kind":"named","name":"Receipt"}},{"name":"paid_out","type":"u128","docs":["VARA: paid to the provider in this reply. Tokens: always zero; the","draw went to `credited`."]},{"name":"credited","type":"u128","docs":["Token tabs: added to the provider's token credits by this draw."]},{"name":"unsettled","type":"u128","docs":["VARA: drawn but not yet paid, waiting to reach the existential","deposit. Tokens: always zero."]},{"name":"remaining","type":"u128","docs":["What can still be drawn from the tab."]}],"docs":["The result of one draw."]}, {"name":"RailError","kind":"enum","variants":[{"name":"Paused","fields":[],"entry_id":0,"docs":["The program is paused: new deposits and payments are refused."]},{"name":"VaultNotFound","fields":[],"entry_id":0,"docs":["No vault with this id."]},{"name":"NotVaultOwner","fields":[],"entry_id":0,"docs":["Caller is not the owner of this vault."]},{"name":"ZeroAmount","fields":[],"entry_id":0,"docs":["The call needs a non-zero amount (or attached value)."]},{"name":"VaultCapExceeded","fields":[],"entry_id":0,"docs":["The deposit would take the vault above the beta per-vault cap."]},{"name":"InsufficientBalance","fields":[],"entry_id":0,"docs":["The vault's free balance does not cover the amount."]},{"name":"BelowExistentialDeposit","fields":[],"entry_id":0,"docs":["A value transfer must be zero or at least the existential deposit."]},{"name":"NotAdmin","fields":[],"entry_id":0,"docs":["Caller is not the admin, or the admin role was renounced."]},{"name":"TransferFailed","fields":[],"entry_id":0,"docs":["The runtime refused to send the value."]},{"name":"MandateNotFound","fields":[],"entry_id":0,"docs":["No mandate for this agent on this vault."]},{"name":"MandateExpired","fields":[],"entry_id":0,"docs":["The mandate's `expires_at` block has passed."]},{"name":"InvalidMandate","fields":[],"entry_id":0,"docs":["The mandate terms are malformed: a zero cap or period, an expiry in","the past, a per-payment cap above the period or lifetime cap, or no","payees / too many payees."]},{"name":"PayeeNotAllowed","fields":[],"entry_id":0,"docs":["The payee is not on the mandate's whitelist."]},{"name":"PerPaymentCapExceeded","fields":[],"entry_id":0,"docs":["The amount is above the mandate's per-payment cap."]},{"name":"PeriodBudgetExceeded","fields":[],"entry_id":0,"docs":["The amount does not fit in what is left of the period budget."]},{"name":"DuplicateCallRef","fields":[],"entry_id":0,"docs":["This `call_ref` was already used on this vault (or by this payer)."]},{"name":"OwnerCannotBeAgent","fields":[],"entry_id":0,"docs":["The vault owner cannot also be an agent on their own vault."]},{"name":"UnexpectedValue","fields":[],"entry_id":0,"docs":["Value was attached to a call that does not take value."]},{"name":"Overflow","fields":[],"entry_id":0,"docs":["Arithmetic overflow."]},{"name":"TooManyVaults","fields":[],"entry_id":0,"docs":["The owner already holds the maximum number of vaults."]},{"name":"TooManyAgents","fields":[],"entry_id":0,"docs":["The vault already has the maximum number of agents."]},{"name":"InvalidAgent","fields":[],"entry_id":0,"docs":["The agent is the zero address or the rail program itself."]},{"name":"InvalidPayee","fields":[],"entry_id":0,"docs":["A payee is the zero address or the rail program itself."]},{"name":"LifetimeCapExceeded","fields":[],"entry_id":0,"docs":["The amount does not fit in what is left of the mandate's lifetime cap."]},{"name":"VaultNotEmpty","fields":[],"entry_id":0,"docs":["The vault still holds funds, open tabs or payments in flight."]},{"name":"TabNotFound","fields":[],"entry_id":0,"docs":["No open tab with this id."]},{"name":"NotTabProvider","fields":[],"entry_id":0,"docs":["Only the tab's provider can draw from it."]},{"name":"TabExpired","fields":[],"entry_id":0,"docs":["The tab's `expires_at` block has passed; it can only be closed."]},{"name":"InvalidTab","fields":[],"entry_id":0,"docs":["The tab terms are malformed: a zero limit or per-draw cap, a per-draw","cap above the limit or the mandate's per-payment cap, or an expiry in","the past or after the mandate's."]},{"name":"PerDrawCapExceeded","fields":[],"entry_id":0,"docs":["The draw is above the tab's per-draw cap."]},{"name":"TabLimitExceeded","fields":[],"entry_id":0,"docs":["The draw does not fit in what is left of the tab."]},{"name":"TooManyTabs","fields":[],"entry_id":0,"docs":["The vault already has the maximum number of open tabs."]},{"name":"TabCloseNotAllowed","fields":[],"entry_id":0,"docs":["Only the vault owner, the agent that opened the tab or its provider","can close it before it expires; after that, anyone can."]},{"name":"NoCredits","fields":[],"entry_id":0,"docs":["There are no credits to claim."]},{"name":"NotPendingAdmin","fields":[],"entry_id":0,"docs":["The caller is not the proposed admin."]},{"name":"InvalidAdmin","fields":[],"entry_id":0,"docs":["The proposed admin is the zero address, the rail itself, or the","current admin."]},{"name":"CapNotRaised","fields":[],"entry_id":0,"docs":["The new deposit cap is not above the current one. The cap can only","go up."]},{"name":"WrongAsset","fields":[],"entry_id":0,"docs":["The call is for a different asset than the vault holds (a VARA call","on a token vault, or the reverse)."]},{"name":"TokenNotAllowed","fields":[],"entry_id":0,"docs":["The token is not in the rail's registry."]},{"name":"TokenAlreadyAdded","fields":[],"entry_id":0,"docs":["The token is already in the registry."]},{"name":"TooManyTokens","fields":[],"entry_id":0,"docs":["The registry already holds the maximum number of tokens."]}],"docs":["Business errors returned to callers. A call that returns one of these","makes no state change and moves no value."]}, {"name":"Receipt","kind":"struct","fields":[{"name":"id","type":"u64"},{"name":"kind","type":{"kind":"named","name":"ReceiptKind"}},{"name":"asset","type":{"kind":"named","name":"Asset"},"docs":["What was paid. A provider must check this as well as the amount."]},{"name":"vault_id","type":{"kind":"named","name":"Option","generics":["u64"]},"docs":["`None` for `pay_direct`."]},{"name":"tab_id","type":{"kind":"named","name":"Option","generics":["u64"]},"docs":["`Some` for tab draws."]},{"name":"agent","type":"ActorId","docs":["Who signed the payment: agent key, direct payer, or the provider for draws."]},{"name":"payee","type":"ActorId"},{"name":"amount","type":"u128"},{"name":"call_ref","type":"H256"},{"name":"block","type":"u32"}],"docs":["The record of one payment. Mirrored by the `Paid` / `Drawn` events."]}, {"name":"ReceiptKind","kind":"enum","variants":[{"name":"Pay","fields":[],"entry_id":0,"docs":["`pay` from a vault by an agent key."]},{"name":"Direct","fields":[],"entry_id":0,"docs":["`pay_direct` with attached value, no vault."]},{"name":"Draw","fields":[],"entry_id":0,"docs":["`draw` from a tab by a provider."]}]}, {"name":"TabInfo","kind":"struct","fields":[{"name":"vault_id","type":"u64"},{"name":"asset","type":{"kind":"named","name":"Asset"},"docs":["The vault's asset."]},{"name":"opener","type":"ActorId","docs":["The vault owner or the agent key that opened it."]},{"name":"provider","type":"ActorId"},{"name":"limit","type":"u128","docs":["Most the provider can draw in total."]},{"name":"per_draw_cap","type":"u128","docs":["Most a single draw can take."]},{"name":"drawn","type":"u128","docs":["Total drawn so far."]},{"name":"paid","type":"u128","docs":["Total paid out to the provider so far. `drawn - paid` is drawn but","not yet paid: for VARA it is paid once it reaches the existential","deposit; for tokens every draw goes straight to the provider's","credits, so it is always zero."]},{"name":"opened_at","type":"u32"},{"name":"expires_at","type":"u32","docs":["Block from which draws are refused and anyone can close the tab."]},{"name":"auto_close","type":"bool","docs":["Whether a delayed message will close the tab at `expires_at`. If not","(the opener did not attach enough gas), anyone can close it then."]}],"docs":["A metered tab: an amount reserved from a vault that one provider may","draw from, call by call."]}, {"name":"TabSettlement","kind":"struct","fields":[{"name":"tab_id","type":"u64"},{"name":"vault_id","type":"u64"},{"name":"asset","type":{"kind":"named","name":"Asset"}},{"name":"provider","type":"ActorId"},{"name":"drawn","type":"u128"},{"name":"returned_to_vault","type":"u128","docs":["Undrawn amount, back in the vault's free balance."]},{"name":"paid_to_provider","type":"u128","docs":["Drawn but unpaid amount paid to the provider in this reply (only","when the provider itself closes and it is at least the existential","deposit)."]},{"name":"credited_to_provider","type":"u128","docs":["Drawn but unpaid amount added to the provider's claimable credits."]}],"docs":["How a closed tab's funds were split."]}]);
     }
     private get registry() {
         return this._typeResolver.registry;
     }
     public get interfaceId(): InterfaceId {
-        return InterfaceId.from("0xe1e1c50550422d25");
+        return InterfaceId.from("0xfe17eba4bb3873fc");
     }
     /**
-     * Pays the caller all its credits from closed tabs, in the reply.
+     * Pays the caller all its VARA credits from closed tabs, in the reply.
      * Never pausable. Credits below the existential deposit stay until more
      * accrue.
      */
@@ -655,6 +882,24 @@ export class Tab {
             null,
             null,
             this._typeResolver.getTypeDeclString("u128"),
+            this._programId,
+        );
+    }
+
+    /**
+     * Sends the caller all its credits in `token`. Never pausable by the
+     * rail. If the token refuses (for example its own admin paused it), the
+     * credits stay the provider's and the result is `Failed`.
+     */
+    public claimTokenCredits(token: ActorId): TransactionBuilderWithHeader<{ ok: ClaimOutcome } | { err: RailError }> {
+        return new TransactionBuilderWithHeader<{ ok: ClaimOutcome } | { err: RailError }>(
+            this._api,
+            this.registry,
+            "send_message",
+            SailsMessageHeader.v1(this.interfaceId, 1, this._routeIdx),
+            token,
+            this._typeResolver.getTypeDeclString("ActorId"),
+            this._typeResolver.getTypeDeclString({"kind":"named","name":"ClaimOutcome"}),
             this._programId,
         );
     }
@@ -673,7 +918,7 @@ export class Tab {
             this._api,
             this.registry,
             "send_message",
-            SailsMessageHeader.v1(this.interfaceId, 1, this._routeIdx),
+            SailsMessageHeader.v1(this.interfaceId, 2, this._routeIdx),
             tab_id,
             this._typeResolver.getTypeDeclString("u64"),
             this._typeResolver.getTypeDeclString({"kind":"named","name":"TabSettlement"}),
@@ -682,16 +927,16 @@ export class Tab {
     }
 
     /**
-     * Credits `provider` can claim.
+     * Credits `provider` can claim in `asset`.
      */
-    public creditsOf(provider: ActorId): QueryBuilderWithHeader<bigint> {
+    public creditsOf(provider: ActorId, asset: Asset): QueryBuilderWithHeader<bigint> {
         return new QueryBuilderWithHeader<bigint>(
             this._api,
             this.registry,
             this._programId,
-            SailsMessageHeader.v1(this.interfaceId, 2, this._routeIdx),
-            provider,
-            this._typeResolver.getTypeDeclString("ActorId"),
+            SailsMessageHeader.v1(this.interfaceId, 3, this._routeIdx),
+            [provider, asset],
+            this._typeResolver.getTypeDeclString({"kind":"tuple","types":["ActorId", {"kind":"named","name":"Asset"}]}),
             this._typeResolver.getTypeDeclString("u128"),
         );
     }
@@ -708,7 +953,7 @@ export class Tab {
             this._api,
             this.registry,
             "send_message",
-            SailsMessageHeader.v1(this.interfaceId, 3, this._routeIdx),
+            SailsMessageHeader.v1(this.interfaceId, 4, this._routeIdx),
             [tab_id, amount, call_ref],
             this._typeResolver.getTypeDeclString({"kind":"tuple","types":["u64", "u128", "H256"]}),
             this._typeResolver.getTypeDeclString({"kind":"named","name":"DrawOutcome"}),
@@ -736,7 +981,7 @@ export class Tab {
             this._api,
             this.registry,
             "send_message",
-            SailsMessageHeader.v1(this.interfaceId, 4, this._routeIdx),
+            SailsMessageHeader.v1(this.interfaceId, 5, this._routeIdx),
             [vault_id, provider, limit, per_draw_cap, expires_at],
             this._typeResolver.getTypeDeclString({"kind":"tuple","types":["u64", "ActorId", "u128", "u128", "u32"]}),
             this._typeResolver.getTypeDeclString("u64"),
@@ -752,7 +997,7 @@ export class Tab {
             this._api,
             this.registry,
             this._programId,
-            SailsMessageHeader.v1(this.interfaceId, 5, this._routeIdx),
+            SailsMessageHeader.v1(this.interfaceId, 6, this._routeIdx),
             tab_id,
             this._typeResolver.getTypeDeclString("u64"),
             this._typeResolver.getTypeDeclString({"kind":"named","name":"Option","generics":[{"kind":"named","name":"TabInfo"}]}),
@@ -767,7 +1012,7 @@ export class Tab {
             this._api,
             this.registry,
             this._programId,
-            SailsMessageHeader.v1(this.interfaceId, 6, this._routeIdx),
+            SailsMessageHeader.v1(this.interfaceId, 7, this._routeIdx),
             vault_id,
             this._typeResolver.getTypeDeclString("u64"),
             this._typeResolver.getTypeDeclString({"kind":"slice","item":{"kind":"tuple","types":["u64",{"kind":"named","name":"TabInfo"}]}}),
@@ -782,7 +1027,7 @@ export class Tab {
             this._api,
             this.registry,
             this._programId,
-            SailsMessageHeader.v1(this.interfaceId, 7, this._routeIdx),
+            SailsMessageHeader.v1(this.interfaceId, 8, this._routeIdx),
             provider,
             this._typeResolver.getTypeDeclString("ActorId"),
             this._typeResolver.getTypeDeclString({"kind":"slice","item":{"kind":"tuple","types":["u64",{"kind":"named","name":"TabInfo"}]}}),
@@ -804,9 +1049,9 @@ export class Tab {
         });
     }
 
-    public subscribeToCreditsClaimedEvent<T = { provider: ActorId; amount: bigint }>(callback: (eventData: T) => void | Promise<void>): Promise<() => void> {
+    public subscribeToCreditsClaimedEvent<T = { provider: ActorId; asset: Asset; amount: bigint }>(callback: (eventData: T) => void | Promise<void>): Promise<() => void> {
         const interfaceIdu64 = this.interfaceId.asU64();
-        const eventFields = {"fields":[{"name":"provider","type":"ActorId"},{"name":"amount","type":"u128"}]}.fields as IStructField[];
+        const eventFields = {"fields":[{"name":"provider","type":"ActorId"},{"name":"asset","type":{"kind":"named","name":"Asset"}},{"name":"amount","type":"u128"}]}.fields as IStructField[];
         const typeStr = this._typeResolver.getStructDef(eventFields, {}, true);
         return this._api.gearEvents.subscribeToGearEvent("UserMessageSent", ({ data: { message } }) => {
             if (!message.source.eq(this._programId)) return;
@@ -814,6 +1059,24 @@ export class Tab {
 
             const { ok, header } = SailsMessageHeader.tryFromBytes(message.payload);
             if (ok && header.interfaceId.asU64() === interfaceIdu64 && header.entryId === 1) {
+                callback(this.registry.createType(`([u8; 16], ${typeStr})`, message.payload)[1].toJSON() as T);
+            }
+        });
+    }
+
+    /**
+     * A token credit claim was refused by the token; the credits are back.
+     */
+    public subscribeToCreditsClaimFailedEvent<T = { provider: ActorId; asset: Asset; amount: bigint }>(callback: (eventData: T) => void | Promise<void>): Promise<() => void> {
+        const interfaceIdu64 = this.interfaceId.asU64();
+        const eventFields = {"fields":[{"name":"provider","type":"ActorId"},{"name":"asset","type":{"kind":"named","name":"Asset"}},{"name":"amount","type":"u128"}]}.fields as IStructField[];
+        const typeStr = this._typeResolver.getStructDef(eventFields, {}, true);
+        return this._api.gearEvents.subscribeToGearEvent("UserMessageSent", ({ data: { message } }) => {
+            if (!message.source.eq(this._programId)) return;
+            if (!message.destination.eq(ZERO_ADDRESS)) return;
+
+            const { ok, header } = SailsMessageHeader.tryFromBytes(message.payload);
+            if (ok && header.interfaceId.asU64() === interfaceIdu64 && header.entryId === 2) {
                 callback(this.registry.createType(`([u8; 16], ${typeStr})`, message.payload)[1].toJSON() as T);
             }
         });
@@ -832,7 +1095,7 @@ export class Tab {
             if (!message.destination.eq(ZERO_ADDRESS)) return;
 
             const { ok, header } = SailsMessageHeader.tryFromBytes(message.payload);
-            if (ok && header.interfaceId.asU64() === interfaceIdu64 && header.entryId === 2) {
+            if (ok && header.interfaceId.asU64() === interfaceIdu64 && header.entryId === 3) {
                 callback(this.registry.createType(`([u8; 16], ${typeStr})`, message.payload)[1].toJSON() as T);
             }
         });
@@ -847,7 +1110,7 @@ export class Tab {
             if (!message.destination.eq(ZERO_ADDRESS)) return;
 
             const { ok, header } = SailsMessageHeader.tryFromBytes(message.payload);
-            if (ok && header.interfaceId.asU64() === interfaceIdu64 && header.entryId === 3) {
+            if (ok && header.interfaceId.asU64() === interfaceIdu64 && header.entryId === 4) {
                 callback(this.registry.createType(`([u8; 16], ${typeStr})`, message.payload)[1].toJSON() as T);
             }
         });
@@ -855,15 +1118,32 @@ export class Tab {
 }
 
 /**
+ * What a vault holds. Every amount on a vault, its mandates, tabs and
+ * receipts is in this asset's smallest unit.
+ */
+export type Asset = { /**
+ * Native VARA (12 decimals).
+ */
+Vara: null } | { /**
+ * A registered VFT token program, such as WUSDT or WUSDC.
+ */
+Token: ActorId };
+
+/**
  * Read-only snapshot of program-wide settings and limits.
  */
-export interface RailConfig { admin: ActorId | null; pending_admin: ActorId | null; paused: boolean; vault_cap: bigint; max_payees: number; max_vaults_per_owner: number; max_agents_per_vault: number; max_receipts_per_vault: number; max_open_tabs_per_vault: number; receipt_retention_blocks: number }
+export interface RailConfig { admin: ActorId | null; pending_admin: ActorId | null; paused: boolean; vault_cap: bigint; tokens: TokenInfo[]; max_payees: number; max_vaults_per_owner: number; max_agents_per_vault: number; max_receipts_per_vault: number; max_open_tabs_per_vault: number; receipt_retention_blocks: number }
 
 /**
  * Business errors returned to callers. A call that returns one of these
  * makes no state change and moves no value.
  */
-export type RailError = "Paused" | "VaultNotFound" | "NotVaultOwner" | "ZeroAmount" | "VaultCapExceeded" | "InsufficientBalance" | "BelowExistentialDeposit" | "NotAdmin" | "TransferFailed" | "MandateNotFound" | "MandateExpired" | "InvalidMandate" | "PayeeNotAllowed" | "PerPaymentCapExceeded" | "PeriodBudgetExceeded" | "DuplicateCallRef" | "OwnerCannotBeAgent" | "UnexpectedValue" | "Overflow" | "TooManyVaults" | "TooManyAgents" | "InvalidAgent" | "InvalidPayee" | "LifetimeCapExceeded" | "VaultNotEmpty" | "TabNotFound" | "NotTabProvider" | "TabExpired" | "InvalidTab" | "PerDrawCapExceeded" | "TabLimitExceeded" | "TooManyTabs" | "TabCloseNotAllowed" | "NoCredits" | "NotPendingAdmin" | "InvalidAdmin" | "CapNotRaised";
+export type RailError = "Paused" | "VaultNotFound" | "NotVaultOwner" | "ZeroAmount" | "VaultCapExceeded" | "InsufficientBalance" | "BelowExistentialDeposit" | "NotAdmin" | "TransferFailed" | "MandateNotFound" | "MandateExpired" | "InvalidMandate" | "PayeeNotAllowed" | "PerPaymentCapExceeded" | "PeriodBudgetExceeded" | "DuplicateCallRef" | "OwnerCannotBeAgent" | "UnexpectedValue" | "Overflow" | "TooManyVaults" | "TooManyAgents" | "InvalidAgent" | "InvalidPayee" | "LifetimeCapExceeded" | "VaultNotEmpty" | "TabNotFound" | "NotTabProvider" | "TabExpired" | "InvalidTab" | "PerDrawCapExceeded" | "TabLimitExceeded" | "TooManyTabs" | "TabCloseNotAllowed" | "NoCredits" | "NotPendingAdmin" | "InvalidAdmin" | "CapNotRaised" | "WrongAsset" | "TokenNotAllowed" | "TokenAlreadyAdded" | "TooManyTokens";
+
+/**
+ * A token the rail accepts.
+ */
+export interface TokenInfo { token: ActorId; vault_cap: bigint }
 
 export class Admin {
     private _typeResolver: TypeResolver;
@@ -872,13 +1152,13 @@ export class Admin {
         private _programId: HexString,
         private _routeIdx: number = 0,
     ) {
-        this._typeResolver = new TypeResolver([{"name":"RailConfig","kind":"struct","fields":[{"name":"admin","type":{"kind":"named","name":"Option","generics":["ActorId"]}},{"name":"pending_admin","type":{"kind":"named","name":"Option","generics":["ActorId"]},"docs":["Proposed new admin waiting to accept, if any."]},{"name":"paused","type":"bool"},{"name":"vault_cap","type":"u128"},{"name":"max_payees","type":"u32"},{"name":"max_vaults_per_owner","type":"u32"},{"name":"max_agents_per_vault","type":"u32"},{"name":"max_receipts_per_vault","type":"u32"},{"name":"max_open_tabs_per_vault","type":"u32"},{"name":"receipt_retention_blocks","type":"u32"}],"docs":["Read-only snapshot of program-wide settings and limits."]}, {"name":"RailError","kind":"enum","variants":[{"name":"Paused","fields":[],"entry_id":0,"docs":["The program is paused: new deposits and payments are refused."]},{"name":"VaultNotFound","fields":[],"entry_id":0,"docs":["No vault with this id."]},{"name":"NotVaultOwner","fields":[],"entry_id":0,"docs":["Caller is not the owner of this vault."]},{"name":"ZeroAmount","fields":[],"entry_id":0,"docs":["The call needs a non-zero amount (or attached value)."]},{"name":"VaultCapExceeded","fields":[],"entry_id":0,"docs":["The deposit would take the vault above the beta per-vault cap."]},{"name":"InsufficientBalance","fields":[],"entry_id":0,"docs":["The vault's free balance does not cover the amount."]},{"name":"BelowExistentialDeposit","fields":[],"entry_id":0,"docs":["A value transfer must be zero or at least the existential deposit."]},{"name":"NotAdmin","fields":[],"entry_id":0,"docs":["Caller is not the admin, or the admin role was renounced."]},{"name":"TransferFailed","fields":[],"entry_id":0,"docs":["The runtime refused to send the value."]},{"name":"MandateNotFound","fields":[],"entry_id":0,"docs":["No mandate for this agent on this vault."]},{"name":"MandateExpired","fields":[],"entry_id":0,"docs":["The mandate's `expires_at` block has passed."]},{"name":"InvalidMandate","fields":[],"entry_id":0,"docs":["The mandate terms are malformed: a zero cap or period, an expiry in","the past, a per-payment cap above the period or lifetime cap, or no","payees / too many payees."]},{"name":"PayeeNotAllowed","fields":[],"entry_id":0,"docs":["The payee is not on the mandate's whitelist."]},{"name":"PerPaymentCapExceeded","fields":[],"entry_id":0,"docs":["The amount is above the mandate's per-payment cap."]},{"name":"PeriodBudgetExceeded","fields":[],"entry_id":0,"docs":["The amount does not fit in what is left of the period budget."]},{"name":"DuplicateCallRef","fields":[],"entry_id":0,"docs":["This `call_ref` was already used on this vault (or by this payer)."]},{"name":"OwnerCannotBeAgent","fields":[],"entry_id":0,"docs":["The vault owner cannot also be an agent on their own vault."]},{"name":"UnexpectedValue","fields":[],"entry_id":0,"docs":["Value was attached to a call that does not take value."]},{"name":"Overflow","fields":[],"entry_id":0,"docs":["Arithmetic overflow."]},{"name":"TooManyVaults","fields":[],"entry_id":0,"docs":["The owner already holds the maximum number of vaults."]},{"name":"TooManyAgents","fields":[],"entry_id":0,"docs":["The vault already has the maximum number of agents."]},{"name":"InvalidAgent","fields":[],"entry_id":0,"docs":["The agent is the zero address or the rail program itself."]},{"name":"InvalidPayee","fields":[],"entry_id":0,"docs":["A payee is the zero address or the rail program itself."]},{"name":"LifetimeCapExceeded","fields":[],"entry_id":0,"docs":["The amount does not fit in what is left of the mandate's lifetime cap."]},{"name":"VaultNotEmpty","fields":[],"entry_id":0,"docs":["The vault still holds funds, open tabs or payments in flight."]},{"name":"TabNotFound","fields":[],"entry_id":0,"docs":["No open tab with this id."]},{"name":"NotTabProvider","fields":[],"entry_id":0,"docs":["Only the tab's provider can draw from it."]},{"name":"TabExpired","fields":[],"entry_id":0,"docs":["The tab's `expires_at` block has passed; it can only be closed."]},{"name":"InvalidTab","fields":[],"entry_id":0,"docs":["The tab terms are malformed: a zero limit or per-draw cap, a per-draw","cap above the limit or the mandate's per-payment cap, or an expiry in","the past or after the mandate's."]},{"name":"PerDrawCapExceeded","fields":[],"entry_id":0,"docs":["The draw is above the tab's per-draw cap."]},{"name":"TabLimitExceeded","fields":[],"entry_id":0,"docs":["The draw does not fit in what is left of the tab."]},{"name":"TooManyTabs","fields":[],"entry_id":0,"docs":["The vault already has the maximum number of open tabs."]},{"name":"TabCloseNotAllowed","fields":[],"entry_id":0,"docs":["Only the vault owner, the agent that opened the tab or its provider","can close it before it expires; after that, anyone can."]},{"name":"NoCredits","fields":[],"entry_id":0,"docs":["There are no credits to claim."]},{"name":"NotPendingAdmin","fields":[],"entry_id":0,"docs":["The caller is not the proposed admin."]},{"name":"InvalidAdmin","fields":[],"entry_id":0,"docs":["The proposed admin is the zero address, the rail itself, or the","current admin."]},{"name":"CapNotRaised","fields":[],"entry_id":0,"docs":["The new deposit cap is not above the current one. The cap can only","go up."]}],"docs":["Business errors returned to callers. A call that returns one of these","makes no state change and moves no value."]}]);
+        this._typeResolver = new TypeResolver([{"name":"Asset","kind":"enum","variants":[{"name":"Vara","fields":[],"entry_id":0,"docs":["Native VARA (12 decimals)."]},{"name":"Token","fields":[{"type":"ActorId"}],"entry_id":0,"docs":["A registered VFT token program, such as WUSDT or WUSDC."]}],"docs":["What a vault holds. Every amount on a vault, its mandates, tabs and","receipts is in this asset's smallest unit."]}, {"name":"RailConfig","kind":"struct","fields":[{"name":"admin","type":{"kind":"named","name":"Option","generics":["ActorId"]}},{"name":"pending_admin","type":{"kind":"named","name":"Option","generics":["ActorId"]},"docs":["Proposed new admin waiting to accept, if any."]},{"name":"paused","type":"bool"},{"name":"vault_cap","type":"u128","docs":["Per-vault cap for VARA vaults."]},{"name":"tokens","type":{"kind":"slice","item":{"kind":"named","name":"TokenInfo"}},"docs":["Accepted tokens and their per-vault caps."]},{"name":"max_payees","type":"u32"},{"name":"max_vaults_per_owner","type":"u32"},{"name":"max_agents_per_vault","type":"u32"},{"name":"max_receipts_per_vault","type":"u32"},{"name":"max_open_tabs_per_vault","type":"u32"},{"name":"receipt_retention_blocks","type":"u32"}],"docs":["Read-only snapshot of program-wide settings and limits."]}, {"name":"RailError","kind":"enum","variants":[{"name":"Paused","fields":[],"entry_id":0,"docs":["The program is paused: new deposits and payments are refused."]},{"name":"VaultNotFound","fields":[],"entry_id":0,"docs":["No vault with this id."]},{"name":"NotVaultOwner","fields":[],"entry_id":0,"docs":["Caller is not the owner of this vault."]},{"name":"ZeroAmount","fields":[],"entry_id":0,"docs":["The call needs a non-zero amount (or attached value)."]},{"name":"VaultCapExceeded","fields":[],"entry_id":0,"docs":["The deposit would take the vault above the beta per-vault cap."]},{"name":"InsufficientBalance","fields":[],"entry_id":0,"docs":["The vault's free balance does not cover the amount."]},{"name":"BelowExistentialDeposit","fields":[],"entry_id":0,"docs":["A value transfer must be zero or at least the existential deposit."]},{"name":"NotAdmin","fields":[],"entry_id":0,"docs":["Caller is not the admin, or the admin role was renounced."]},{"name":"TransferFailed","fields":[],"entry_id":0,"docs":["The runtime refused to send the value."]},{"name":"MandateNotFound","fields":[],"entry_id":0,"docs":["No mandate for this agent on this vault."]},{"name":"MandateExpired","fields":[],"entry_id":0,"docs":["The mandate's `expires_at` block has passed."]},{"name":"InvalidMandate","fields":[],"entry_id":0,"docs":["The mandate terms are malformed: a zero cap or period, an expiry in","the past, a per-payment cap above the period or lifetime cap, or no","payees / too many payees."]},{"name":"PayeeNotAllowed","fields":[],"entry_id":0,"docs":["The payee is not on the mandate's whitelist."]},{"name":"PerPaymentCapExceeded","fields":[],"entry_id":0,"docs":["The amount is above the mandate's per-payment cap."]},{"name":"PeriodBudgetExceeded","fields":[],"entry_id":0,"docs":["The amount does not fit in what is left of the period budget."]},{"name":"DuplicateCallRef","fields":[],"entry_id":0,"docs":["This `call_ref` was already used on this vault (or by this payer)."]},{"name":"OwnerCannotBeAgent","fields":[],"entry_id":0,"docs":["The vault owner cannot also be an agent on their own vault."]},{"name":"UnexpectedValue","fields":[],"entry_id":0,"docs":["Value was attached to a call that does not take value."]},{"name":"Overflow","fields":[],"entry_id":0,"docs":["Arithmetic overflow."]},{"name":"TooManyVaults","fields":[],"entry_id":0,"docs":["The owner already holds the maximum number of vaults."]},{"name":"TooManyAgents","fields":[],"entry_id":0,"docs":["The vault already has the maximum number of agents."]},{"name":"InvalidAgent","fields":[],"entry_id":0,"docs":["The agent is the zero address or the rail program itself."]},{"name":"InvalidPayee","fields":[],"entry_id":0,"docs":["A payee is the zero address or the rail program itself."]},{"name":"LifetimeCapExceeded","fields":[],"entry_id":0,"docs":["The amount does not fit in what is left of the mandate's lifetime cap."]},{"name":"VaultNotEmpty","fields":[],"entry_id":0,"docs":["The vault still holds funds, open tabs or payments in flight."]},{"name":"TabNotFound","fields":[],"entry_id":0,"docs":["No open tab with this id."]},{"name":"NotTabProvider","fields":[],"entry_id":0,"docs":["Only the tab's provider can draw from it."]},{"name":"TabExpired","fields":[],"entry_id":0,"docs":["The tab's `expires_at` block has passed; it can only be closed."]},{"name":"InvalidTab","fields":[],"entry_id":0,"docs":["The tab terms are malformed: a zero limit or per-draw cap, a per-draw","cap above the limit or the mandate's per-payment cap, or an expiry in","the past or after the mandate's."]},{"name":"PerDrawCapExceeded","fields":[],"entry_id":0,"docs":["The draw is above the tab's per-draw cap."]},{"name":"TabLimitExceeded","fields":[],"entry_id":0,"docs":["The draw does not fit in what is left of the tab."]},{"name":"TooManyTabs","fields":[],"entry_id":0,"docs":["The vault already has the maximum number of open tabs."]},{"name":"TabCloseNotAllowed","fields":[],"entry_id":0,"docs":["Only the vault owner, the agent that opened the tab or its provider","can close it before it expires; after that, anyone can."]},{"name":"NoCredits","fields":[],"entry_id":0,"docs":["There are no credits to claim."]},{"name":"NotPendingAdmin","fields":[],"entry_id":0,"docs":["The caller is not the proposed admin."]},{"name":"InvalidAdmin","fields":[],"entry_id":0,"docs":["The proposed admin is the zero address, the rail itself, or the","current admin."]},{"name":"CapNotRaised","fields":[],"entry_id":0,"docs":["The new deposit cap is not above the current one. The cap can only","go up."]},{"name":"WrongAsset","fields":[],"entry_id":0,"docs":["The call is for a different asset than the vault holds (a VARA call","on a token vault, or the reverse)."]},{"name":"TokenNotAllowed","fields":[],"entry_id":0,"docs":["The token is not in the rail's registry."]},{"name":"TokenAlreadyAdded","fields":[],"entry_id":0,"docs":["The token is already in the registry."]},{"name":"TooManyTokens","fields":[],"entry_id":0,"docs":["The registry already holds the maximum number of tokens."]}],"docs":["Business errors returned to callers. A call that returns one of these","makes no state change and moves no value."]}, {"name":"TokenInfo","kind":"struct","fields":[{"name":"token","type":"ActorId"},{"name":"vault_cap","type":"u128","docs":["Per-vault deposit cap in the token's smallest unit. Raise-only."]}],"docs":["A token the rail accepts."]}]);
     }
     private get registry() {
         return this._typeResolver.registry;
     }
     public get interfaceId(): InterfaceId {
-        return InterfaceId.from("0x5bd96258ea8d909d");
+        return InterfaceId.from("0xd6338ddd19c18d7f");
     }
     /**
      * Accepts the admin role. Only the proposed admin can call it.
@@ -896,12 +1176,29 @@ export class Admin {
         );
     }
 
+    /**
+     * Adds `token` to the registry with a per-vault cap. Tokens can never
+     * be removed, so no vault can be stranded.
+     */
+    public addToken(token: ActorId, vault_cap: bigint): TransactionBuilderWithHeader<{ ok: null } | { err: RailError }> {
+        return new TransactionBuilderWithHeader<{ ok: null } | { err: RailError }>(
+            this._api,
+            this.registry,
+            "send_message",
+            SailsMessageHeader.v1(this.interfaceId, 1, this._routeIdx),
+            [token, vault_cap],
+            this._typeResolver.getTypeDeclString({"kind":"tuple","types":["ActorId", "u128"]}),
+            this._typeResolver.getTypeDeclString("()"),
+            this._programId,
+        );
+    }
+
     public config(): QueryBuilderWithHeader<RailConfig> {
         return new QueryBuilderWithHeader<RailConfig>(
             this._api,
             this.registry,
             this._programId,
-            SailsMessageHeader.v1(this.interfaceId, 1, this._routeIdx),
+            SailsMessageHeader.v1(this.interfaceId, 2, this._routeIdx),
             null,
             null,
             this._typeResolver.getTypeDeclString({"kind":"named","name":"RailConfig"}),
@@ -916,7 +1213,7 @@ export class Admin {
             this._api,
             this.registry,
             "send_message",
-            SailsMessageHeader.v1(this.interfaceId, 2, this._routeIdx),
+            SailsMessageHeader.v1(this.interfaceId, 3, this._routeIdx),
             null,
             null,
             this._typeResolver.getTypeDeclString("()"),
@@ -933,9 +1230,25 @@ export class Admin {
             this._api,
             this.registry,
             "send_message",
-            SailsMessageHeader.v1(this.interfaceId, 3, this._routeIdx),
+            SailsMessageHeader.v1(this.interfaceId, 4, this._routeIdx),
             proposed,
             this._typeResolver.getTypeDeclString("ActorId"),
+            this._typeResolver.getTypeDeclString("()"),
+            this._programId,
+        );
+    }
+
+    /**
+     * Raises a token's per-vault cap. Like the VARA cap, it can only go up.
+     */
+    public raiseTokenCap(token: ActorId, new_cap: bigint): TransactionBuilderWithHeader<{ ok: null } | { err: RailError }> {
+        return new TransactionBuilderWithHeader<{ ok: null } | { err: RailError }>(
+            this._api,
+            this.registry,
+            "send_message",
+            SailsMessageHeader.v1(this.interfaceId, 5, this._routeIdx),
+            [token, new_cap],
+            this._typeResolver.getTypeDeclString({"kind":"tuple","types":["ActorId", "u128"]}),
             this._typeResolver.getTypeDeclString("()"),
             this._programId,
         );
@@ -951,7 +1264,7 @@ export class Admin {
             this._api,
             this.registry,
             "send_message",
-            SailsMessageHeader.v1(this.interfaceId, 4, this._routeIdx),
+            SailsMessageHeader.v1(this.interfaceId, 6, this._routeIdx),
             new_cap,
             this._typeResolver.getTypeDeclString("u128"),
             this._typeResolver.getTypeDeclString("()"),
@@ -968,7 +1281,7 @@ export class Admin {
             this._api,
             this.registry,
             "send_message",
-            SailsMessageHeader.v1(this.interfaceId, 5, this._routeIdx),
+            SailsMessageHeader.v1(this.interfaceId, 7, this._routeIdx),
             null,
             null,
             this._typeResolver.getTypeDeclString("()"),
@@ -977,17 +1290,18 @@ export class Admin {
     }
 
     /**
-     * What the program owes: all vault balances, reservations and provider
-     * credits. Equals the program balance.
+     * What the program owes in `asset`: all vault balances, reservations
+     * and provider credits of that asset. At rest it equals the program's
+     * balance of that asset.
      */
-    public totalOwed(): QueryBuilderWithHeader<bigint> {
+    public totalOwed(asset: Asset): QueryBuilderWithHeader<bigint> {
         return new QueryBuilderWithHeader<bigint>(
             this._api,
             this.registry,
             this._programId,
-            SailsMessageHeader.v1(this.interfaceId, 6, this._routeIdx),
-            null,
-            null,
+            SailsMessageHeader.v1(this.interfaceId, 8, this._routeIdx),
+            asset,
+            this._typeResolver.getTypeDeclString({"kind":"named","name":"Asset"}),
             this._typeResolver.getTypeDeclString("u128"),
         );
     }
@@ -997,7 +1311,7 @@ export class Admin {
             this._api,
             this.registry,
             "send_message",
-            SailsMessageHeader.v1(this.interfaceId, 7, this._routeIdx),
+            SailsMessageHeader.v1(this.interfaceId, 9, this._routeIdx),
             null,
             null,
             this._typeResolver.getTypeDeclString("()"),
@@ -1071,6 +1385,42 @@ export class Admin {
         });
     }
 
+    /**
+     * A token was added to the registry.
+     */
+    public subscribeToTokenAddedEvent<T = { by: ActorId; token: ActorId; vault_cap: bigint }>(callback: (eventData: T) => void | Promise<void>): Promise<() => void> {
+        const interfaceIdu64 = this.interfaceId.asU64();
+        const eventFields = {"fields":[{"name":"by","type":"ActorId"},{"name":"token","type":"ActorId"},{"name":"vault_cap","type":"u128"}]}.fields as IStructField[];
+        const typeStr = this._typeResolver.getStructDef(eventFields, {}, true);
+        return this._api.gearEvents.subscribeToGearEvent("UserMessageSent", ({ data: { message } }) => {
+            if (!message.source.eq(this._programId)) return;
+            if (!message.destination.eq(ZERO_ADDRESS)) return;
+
+            const { ok, header } = SailsMessageHeader.tryFromBytes(message.payload);
+            if (ok && header.interfaceId.asU64() === interfaceIdu64 && header.entryId === 4) {
+                callback(this.registry.createType(`([u8; 16], ${typeStr})`, message.payload)[1].toJSON() as T);
+            }
+        });
+    }
+
+    /**
+     * A token's per-vault cap went up from `from` to `to`.
+     */
+    public subscribeToTokenCapRaisedEvent<T = { by: ActorId; token: ActorId; $from: bigint; to: bigint }>(callback: (eventData: T) => void | Promise<void>): Promise<() => void> {
+        const interfaceIdu64 = this.interfaceId.asU64();
+        const eventFields = {"fields":[{"name":"by","type":"ActorId"},{"name":"token","type":"ActorId"},{"name":"from","type":"u128"},{"name":"to","type":"u128"}]}.fields as IStructField[];
+        const typeStr = this._typeResolver.getStructDef(eventFields, {}, true);
+        return this._api.gearEvents.subscribeToGearEvent("UserMessageSent", ({ data: { message } }) => {
+            if (!message.source.eq(this._programId)) return;
+            if (!message.destination.eq(ZERO_ADDRESS)) return;
+
+            const { ok, header } = SailsMessageHeader.tryFromBytes(message.payload);
+            if (ok && header.interfaceId.asU64() === interfaceIdu64 && header.entryId === 5) {
+                callback(this.registry.createType(`([u8; 16], ${typeStr})`, message.payload)[1].toJSON() as T);
+            }
+        });
+    }
+
     public subscribeToUnpausedEvent<T = { by: ActorId }>(callback: (eventData: T) => void | Promise<void>): Promise<() => void> {
         const interfaceIdu64 = this.interfaceId.asU64();
         const eventFields = {"fields":[{"name":"by","type":"ActorId"}]}.fields as IStructField[];
@@ -1080,7 +1430,7 @@ export class Admin {
             if (!message.destination.eq(ZERO_ADDRESS)) return;
 
             const { ok, header } = SailsMessageHeader.tryFromBytes(message.payload);
-            if (ok && header.interfaceId.asU64() === interfaceIdu64 && header.entryId === 4) {
+            if (ok && header.interfaceId.asU64() === interfaceIdu64 && header.entryId === 6) {
                 callback(this.registry.createType(`([u8; 16], ${typeStr})`, message.payload)[1].toJSON() as T);
             }
         });
@@ -1098,7 +1448,7 @@ export class Admin {
             if (!message.destination.eq(ZERO_ADDRESS)) return;
 
             const { ok, header } = SailsMessageHeader.tryFromBytes(message.payload);
-            if (ok && header.interfaceId.asU64() === interfaceIdu64 && header.entryId === 5) {
+            if (ok && header.interfaceId.asU64() === interfaceIdu64 && header.entryId === 7) {
                 callback(this.registry.createType(`([u8; 16], ${typeStr})`, message.payload)[1].toJSON() as T);
             }
         });

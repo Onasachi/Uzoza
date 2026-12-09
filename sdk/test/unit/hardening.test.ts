@@ -53,7 +53,7 @@ describe('input checks run before any network call', () => {
     await invalid(rail.pay(signer, { vaultId: 1, payee: 'nope', amount: VARA, callRef: REF }), /payee/);
     await invalid(rail.pay({} as any, { vaultId: 1, payee: BOB, amount: VARA, callRef: REF }), /signer/);
     await invalid(rail.vault(-3), /vaultId/);
-    await invalid(rail.verifyPayment({ vaultId: 1, callRef: REF, payee: 'x', minAmount: 0n }), /payee/);
+    await invalid(rail.verifyPayment({ vaultId: 1, callRef: REF, payee: 'x', asset: 'VARA', minAmount: 0n }), /payee/);
     expect(() => new Uzoza(offline, '0x12' as any)).toThrow(UzozaError);
   });
 
