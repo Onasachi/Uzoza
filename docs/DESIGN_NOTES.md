@@ -275,6 +275,30 @@ limits falling 10% a step:
 
 All six sweeps fail on the code before the fix and pass after it.
 
+**Third finding (second review round): hooks must do bounded work.** The
+hook runs on a fixed budget, so any work in it that grows with state is a
+liability:
+
+- **What failed:** recording a direct receipt also pruned every expired
+  one. After about 100 had expired, the hook ran out of its 3 billion gas.
+- **Why it was permanent:** a failed hook is reverted and not retried, so
+  the backlog never shrank. Every later direct payment then paid the payee
+  but recorded no receipt, and left its `call_ref` stuck as pending.
+- **The fix:** each new receipt now prunes at most `MAX_PRUNE_PER_RECEIPT` (8)
+  expired ones, in both the direct and the per-vault rings. The ring caps
+  still hold, because a full ring always drops one.
+- **Also bounded:** the map that hands hook results to the waiting call is
+  pruned the same way, at most 4 stale entries per insert.
+- **Tests:** `tests/hook_budget.rs` builds 300 expired direct receipts (and
+  a full expired vault ring) and checks that every later payment gets its
+  receipt. It fails before the fix.
+
+**Fourth finding (end-to-end, older than this change).** Receipt ids are
+shared by vault and direct payments, so the direct ring's ids have gaps.
+`direct_receipt_for` indexed the ring as if they did not, and missed
+receipts once a vault payment came in between. It now does a binary search
+by id. Also covered in `tests/hook_budget.rs`.
+
 Outcomes: `TokenMove::{Done, Failed, Pending}`,
 `TokenClose::{Closed, Emptied, Failed, Pending}`,
 `PayOutcome::{Paid, Bounced, Pending}`,

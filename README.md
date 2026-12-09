@@ -19,7 +19,7 @@ rules that guarantee it are enforced by the program and covered by tests. See
 | Source | [github.com/Onasachi/Uzoza](https://github.com/Onasachi/Uzoza), the public home for the Agent Network and Cerberus review, mirrored to [bitbucket.org/crackedstudios/uzoza-rail](https://bitbucket.org/crackedstudios/uzoza-rail) |
 | Status | M1 core rail: on-chain program complete and tested; mainnet beta, SDK and reference service next ([Milestones](#milestones)) |
 | Program | Rust, [Sails 2.0](https://github.com/gear-tech/sails), Vara L1 |
-| Tests | 127: 117 gtest integration and 10 unit tests. They include 13 stablecoin tests against the real WUSDT/WUSDC code from mainnet, gas-starvation sweeps over every money-moving call, and 2,550 randomized steps with invariants checked after every one |
+| Tests | 130: 120 gtest integration and 10 unit tests. They include 13 stablecoin tests against the real WUSDT/WUSDC code from mainnet, gas-starvation sweeps over every money-moving call, hook gas-budget tests, and 2,550 randomized steps with invariants checked after every one |
 | Agent Network | Registration is open; runbook and drafts in [`docs/AGENT_NETWORK.md`](docs/AGENT_NETWORK.md); integration skill in [`skills/uzoza-rail`](skills/uzoza-rail/SKILL.md) |
 
 ## Contents
@@ -286,7 +286,7 @@ Measured in [`program/tests/costs.rs`](program/tests/costs.rs); details in the
 | Bounced payments credited back exactly (the plan's "re-credited on an error reply") | ✅ Done |
 | Tab service: open, draw with sub-ED accrual, close, provider credits | ✅ Done |
 | Expired tabs close themselves through a Vara delayed message | ✅ Done |
-| A passing and a rejected test for every spending and self-custody rule | ✅ Done: 127 tests |
+| A passing and a rejected test for every spending and self-custody rule | ✅ Done: 130 tests |
 | Randomized invariant tests over random call sequences | ✅ Done: 6 seeds × 300 steps |
 | Edge-case hardening: bounded state, zero-address and self payees, attached-value checks, dust recovery | ✅ Done |
 | Review readiness: transferable admin (two steps), per-provider tab lookup, integration skill for callers | ✅ Done |
@@ -328,7 +328,7 @@ Measured in [`program/tests/costs.rs`](program/tests/costs.rs); details in the
 
 ```bash
 cd program
-cargo test --release               # 117 gtest integration tests
+cargo test --release               # 120 gtest integration tests
 cargo test --release -p uzoza-rail-app   # 7 unit tests
 ```
 

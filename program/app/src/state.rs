@@ -31,6 +31,11 @@ pub const RECEIPT_RETENTION_BLOCKS: u32 = 28_800;
 pub const MAX_RECEIPTS_PER_VAULT: usize = 128;
 /// Receipts kept for `pay_direct`, across all payers.
 pub const MAX_DIRECT_RECEIPTS: usize = 4_096;
+/// Most expired receipts dropped per new receipt. Receipts are recorded in
+/// reply hooks, which run on a fixed gas budget (`REPLY_DEPOSIT`), so
+/// pruning must be bounded: a backlog drains a few at a time instead of all
+/// at once. The ring caps still hold, since a full ring always drops one.
+pub const MAX_PRUNE_PER_RECEIPT: usize = 8;
 /// Most tabs open on one vault at a time.
 pub const MAX_OPEN_TABS_PER_VAULT: usize = 16;
 /// Most tokens the registry can hold. Bounded so the registry cannot grow
@@ -540,10 +545,10 @@ impl RailState {
 
     pub fn direct_receipt(&self, payer: ActorId, call_ref: H256) -> Option<&Receipt> {
         let id = *self.direct_index.get(&(payer, call_ref))?;
-        let first = self.direct_receipts.front()?.id;
-        self.direct_receipts
-            .get(usize::try_from(id.checked_sub(first)?).ok()?)
-            .filter(|r| r.id == id)
+        // Receipt ids are shared with vault receipts, so the ids in this ring
+        // increase but have gaps: search, don't index.
+        let at = self.direct_receipts.binary_search_by_key(&id, |r| r.id).ok()?;
+        self.direct_receipts.get(at)
     }
 
     fn next_receipt(&mut self) -> ReceiptId {
@@ -581,12 +586,15 @@ impl RailState {
             block,
         };
         let ring = self.vault_receipts.entry(vault_id).or_default();
+        let mut pruned = 0;
         while let Some(front) = ring.front() {
+            let full = ring.len() >= MAX_RECEIPTS_PER_VAULT;
             let too_old = block.saturating_sub(front.block) > RECEIPT_RETENTION_BLOCKS;
-            if !(too_old || ring.len() >= MAX_RECEIPTS_PER_VAULT) {
+            if !(full || (too_old && pruned < MAX_PRUNE_PER_RECEIPT)) {
                 break;
             }
             ring.pop_front();
+            pruned += 1;
         }
         ring.push_back(receipt.clone());
         receipt
@@ -603,13 +611,17 @@ impl RailState {
         call_ref: H256,
         block: u32,
     ) -> Receipt {
+        let mut pruned = 0;
         while let Some(front) = self.direct_receipts.front() {
+            let full = self.direct_receipts.len() >= MAX_DIRECT_RECEIPTS;
             let too_old = block.saturating_sub(front.block) > RECEIPT_RETENTION_BLOCKS;
-            if !(too_old || self.direct_receipts.len() >= MAX_DIRECT_RECEIPTS) {
+            if !(full || (too_old && pruned < MAX_PRUNE_PER_RECEIPT)) {
                 break;
             }
-            let old = self.direct_receipts.pop_front().expect("front exists");
-            self.direct_index.remove(&(old.agent, old.call_ref));
+            if let Some(old) = self.direct_receipts.pop_front() {
+                self.direct_index.remove(&(old.agent, old.call_ref));
+            }
+            pruned += 1;
         }
         let id = self.next_receipt();
         let receipt = Receipt {
@@ -679,13 +691,52 @@ pub fn for_hook(state: &RefCell<RailState>) -> &'static RefCell<RailState> {
 }
 
 /// Results computed by reply hooks, waiting for the call that sent the
-/// message to read them.
-static mut SETTLED: Option<BTreeMap<MessageId, Box<dyn Any>>> = None;
+/// message to read them, plus their insertion order and block so stale
+/// entries can be dropped.
+struct Settled {
+    results: BTreeMap<MessageId, Box<dyn Any>>,
+    order: VecDeque<(u32, MessageId)>,
+}
+
+/// A result older than this has no reader left: the waiting call times
+/// out after 100 blocks (gstd's default) or has already read it.
+const SETTLED_KEEP_BLOCKS: u32 = 200;
+/// Most stale results dropped per new one, to keep hooks' work bounded.
+const MAX_SETTLED_PRUNE: usize = 4;
+
+static mut SETTLED: Option<Settled> = None;
 
 #[allow(static_mut_refs)]
-fn settled() -> &'static mut BTreeMap<MessageId, Box<dyn Any>> {
+fn settled() -> &'static mut Settled {
     // SAFETY: Gear programs are single-threaded; no reference outlives a call.
-    unsafe { SETTLED.get_or_insert_with(BTreeMap::new) }
+    unsafe {
+        SETTLED.get_or_insert_with(|| Settled {
+            results: BTreeMap::new(),
+            order: VecDeque::new(),
+        })
+    }
+}
+
+impl Settled {
+    fn insert(&mut self, id: MessageId, result: Box<dyn Any>) {
+        let now = Syscall::block_height();
+        for _ in 0..MAX_SETTLED_PRUNE {
+            match self.order.front() {
+                Some((at, old)) if now.saturating_sub(*at) > SETTLED_KEEP_BLOCKS => {
+                    self.results.remove(old);
+                    self.order.pop_front();
+                }
+                _ => break,
+            }
+        }
+        self.results.insert(id, result);
+        self.order.push_back((now, id));
+    }
+
+    fn take(&mut self, id: &MessageId) -> Option<Box<dyn Any>> {
+        // Its `order` entry is dropped later by `insert`.
+        self.results.remove(id)
+    }
 }
 
 /// Sends a message and settles its effect on the books in the **reply
@@ -735,7 +786,7 @@ pub async fn send_settled<R: 'static>(
         .expect("reply deposit is non-zero");
     let _ = future.await;
     settled()
-        .remove(&id)
+        .take(&id)
         .and_then(|r| r.downcast::<R>().ok())
         .map(|r| *r)
 }
