@@ -44,32 +44,7 @@ User funds live in one place, the on-chain program, and each key lives with the
 party it belongs to. The agent calls the provider directly for the service
 itself. Only the money goes through the program.
 
-```
- ┌──────────────────────────── Vara L1 mainnet ────────────────────────────┐
- │                                                                         │
- │  UZOZA rail program: Sails, immutable, no admin path to funds           │
- │  ┌──────────┐ ┌──────────┐ ┌────────────┐ ┌───────────┐ ┌────────────┐  │
- │  │  Vault   │ │ Mandate  │ │    Pay     │ │    Tab    │ │   Admin    │  │
- │  │ create   │ │ grant    │ │ pay        │ │ open_tab  │ │ pause      │  │
- │  │ deposit  │ │ revoke   │ │ pay_direct │ │ draw      │ │ unpause    │  │
- │  │ withdraw │ │          │ │ receipts   │ │ close_tab │ │ renounce   │  │
- │  │ close    │ │          │ │            │ │ claim     │ │            │  │
- │  └──────────┘ └──────────┘ └────────────┘ └───────────┘ └────────────┘  │
- │  Holds: vault balances, tab reservations, providers' sub-ED credits     │
- │                                                                         │
- └─────▲────────────────────▲──────────────────────▲─────────────────▲─────┘
-       │ owner signs        │ agent session key    │ provider        │ reads
-       │ in own wallet      │ signs pay/open_tab   │ draws, paid     │ events
-       │                    │ (gas via voucher)    │ in the reply    │
- ┌─────┴──────────┐  ┌──────┴───────────┐  ┌───────┴──────────┐  ┌───┴──────┐
- │ Owner          │  │ Agent machine    │  │ Provider         │  │ Indexer  │
- │ dashboard      │  │ MCP server + SDK │  │ service + SDK    │  │ (ours,   │
- │ (owner's       │  │ encrypted agent  │  │ verifies receipt │  │ no keys) │
- │ browser)       │  │ key, local only  │  │ before serving   │  │          │
- └────────────────┘  └──────────────────┘  └──────────────────┘  └──────────┘
-
- Voucher sponsor (ours): pays gas only, for the rail program only. No funds.
-```
+![Architecture: the UZOZA rail program on Vara mainnet with Vault, Mandate, Pay, Tab and Admin services; the owner dashboard, agent machine and provider sign their own calls; the indexer reads events; a voucher sponsor pays gas only](docs/img/architecture.svg)
 
 | Component | Runs where | What it holds | Built with | Status |
 | --- | --- | --- | --- | --- |
@@ -112,21 +87,7 @@ key can touch them. This is the narrowest form of rule 7 the chain allows.
 Every exit is listed here. A test (`rule_3_value_leaves_only_through_reviewed_paths`)
 fails if a new one appears.
 
-```
-                       ┌──────────────────────────────────┐
-  owner ── create ────►│                                  │── withdraw ─────► owner
-  owner ── deposit ───►│          vault balance           │── close_vault ──► owner
-                       │                                  │
-  agent ── pay ───────►│  checks mandate, then sends ─────┼── zero gas ─────► whitelisted payee
-                       │  (bounce: credited back exactly) │
-                       │                                  │
-  owner/agent ── open ►│  open_tab reserves a limit       │
-                       │   └─ tab reservation ────────────┼── draw reply ───► provider
-                       │        undrawn ─► back to vault  │   (once >= 1 VARA)
-                       │        sub-ED left at close ─────┼── claim ────────► provider
-                       └──────────────────────────────────┘
-  payer ── pay_direct, own value ───────────────────────────── zero gas ─────► payee
-```
+![Where value can move: owners create, deposit, withdraw and close; agents pay whitelisted payees after mandate checks; tabs pay providers in draw replies and through claimed credits; pay_direct sends the payer’s own value straight to the payee](docs/img/value-flow.svg)
 
 Value leaves the program at exactly eight call sites: one zero-gas transfer
 helper, used by two methods, and six replies. Gear always delivers a reply to
@@ -151,28 +112,7 @@ randomized tests check this after every step.
 
 ### Flow A: direct pay, one message per call
 
-```
- Agent (MCP)             Provider                 UZOZA rail                 Payee account
-     │                       │ 1. quote: price,        │                           │
-     │◄── payee, call_ref ───┤                         │                           │
-     │ 2. pay(vault, payee,  │                         │                           │
-     │ amount, call_ref),    │                         │                           │
-     │ signed by agent key;  │                         │                           │
-     │ gas from a voucher    │                         │                           │
-     ├───────────────────────┼────────────────────────►│ checks, in order:         │
-     │                       │                         │ paused? live mandate?     │
-     │                       │                         │ payee whitelisted?        │
-     │                       │                         │ per-payment, period,      │
-     │                       │                         │ lifetime caps? balance?   │
-     │                       │                         │ call_ref unused?          │
-     │                       │                         │ debit, then send ─────────► value, zero gas
-     │                       │                         │◄── delivery reply ────────┤
-     │◄─ Paid(receipt) ──────┼─────────────────────────┤ record receipt, emit Paid │
-     │                       │ 3. check the receipt:   │                           │
-     │                       │ receipt_for or Paid     │                           │
-     │                       ├────────────────────────►│                           │
-     │◄── 4. serves call ────┤                         │                           │
-```
+![Flow A: the provider quotes; the agent signs pay; the rail checks pause, mandate, whitelist, caps, balance and call_ref, sends the value with zero gas, records the receipt and emits Paid; the provider checks the receipt and serves the call](docs/img/flow-a-direct-pay.svg)
 
 If the payee can't accept the value, it comes back with the error reply. The rail
 credits exactly what came back to the vault and to the mandate's budget, records
@@ -181,20 +121,7 @@ no receipt, frees the `call_ref`, and returns `Bounced`. The plan's
 
 ### Flow B: metered tab, for frequent calls
 
-```
- Owner or agent               UZOZA rail                         Provider
-     │ open_tab(vault, provider,   │                                  │
-     │   limit, per_draw, expiry) ─► reserve limit from the vault;    │
-     │                             │ schedule delayed close at expiry │
-     │                             │◄──── draw(tab, price, call_ref) ─┤  before serving
-     │                             │ check per-draw cap and remaining │
-     │                             │ accrue; once >= 1 VARA unpaid,   │
-     │                             │ pay it all in the reply ─────────► value in reply
-     │                             │          ...repeat per call...   │
-     │ close_tab (any time), or    │                                  │
-     │ the delayed close at expiry ─► undrawn ─► vault balance        │
-     │                             │ sub-ED remainder ─► credits ─────► claim_credits
-```
+![Flow B: open_tab reserves a limit; the provider draws before serving each call and is paid in the reply once 1 VARA is owed; close_tab or the delayed close returns the undrawn rest, and sub-ED remainders become credits the provider claims](docs/img/flow-b-metered-tab.svg)
 
 A dishonest provider can take at most the tab. The payer can close it at any time.
 
@@ -433,6 +360,7 @@ docs/
   PLAN.md                the implementation plan
   DESIGN_NOTES.md        decisions and findings
   AGENT_NETWORK.md       review and registration runbook, with drafts
+  img/                   colour diagrams; python3 docs/img/diagrams.py redraws them
 ```
 
 ## Design notes and open questions
