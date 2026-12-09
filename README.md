@@ -35,6 +35,8 @@ rules that guarantee it are enforced by the program and covered by tests. See
 - [Milestones](#milestones)
 - [Testing](#testing)
 - [Build and run](#build-and-run)
+- [Mainnet deployment](#mainnet-deployment)
+- [Agent Network](#agent-network)
 - [Repository layout](#repository-layout)
 - [Design notes and open questions](#design-notes-and-open-questions)
 
@@ -64,13 +66,13 @@ unless another file is named.
 
 | # | Rule | How it is enforced | Tests |
 | --- | --- | --- | --- |
-| 1 | **Only the owner withdraws.** Unspent balance leaves a vault only when its owner withdraws it to their own address, and this works at all times, including while paused. | `withdraw` and `close_vault` check that the caller is the vault owner. The value travels in the reply, and Gear always delivers a reply to the caller. Neither call checks the pause flag. | `rule_1_only_the_owner_withdraws`, `rule_1_withdraw_works_at_all_times` |
-| 2 | **No admin path to funds.** The admin can pause new deposits and payments. It cannot withdraw, change a mandate or payee, or block a withdrawal. | The Admin service can only pause, unpause, raise the deposit cap (never lower it), hand the role over in two steps (`propose_admin`, then `accept_admin` by the new admin), and renounce. Pause blocks `create_vault`, `deposit`, `pay`, `pay_direct`, `open_tab` and `draw`. It never blocks `withdraw`, `close_vault`, `grant`, `revoke`, `close_tab` or `claim_credits`. `renounce` removes the role for good and leaves the rail unpaused. | `rule_2_admin_cannot_move_change_or_block_funds`, `rule_2_admin_calls_change_no_balance`, `rule_2_pause_stops_new_money_in_and_payments_only`, `rule_2_admin_handover_keeps_the_role_pause_only` |
-| 3 | **No upgrade path.** No method migrates or sweeps balances. A new version is a new program. | Gear programs can't be upgraded. No method takes an arbitrary destination for vault funds, and the code makes no exit, sweep or program-creation call. The beta deposit cap is set at deploy and can only be raised; raising it changes no balance. Two tests fail on any change to the custody surface: the exact list of exported methods, and a source scan of every way value can leave the program. | `rule_3_exported_surface_is_exactly_the_reviewed_one`, `rule_3_value_leaves_only_through_reviewed_paths` |
+| 1 | **Only the owner withdraws.** Unspent balance leaves a vault only when its owner withdraws it to their own address, and this works at all times, including while paused. | `withdraw` and `close_vault` (VARA), and `withdraw_token` and `close_token_vault` (WUSDT, WUSDC), check that the caller is the vault owner. VARA travels in the reply, and Gear always delivers a reply to the caller; tokens go to the caller through the token program. None of these calls checks the pause flag. | `rule_1_only_the_owner_withdraws`, `rule_1_withdraw_works_at_all_times` |
+| 2 | **No admin path to funds.** The admin can pause new deposits and payments. It cannot withdraw, change a mandate or payee, or block a withdrawal. | The Admin service can only pause, unpause, raise deposit caps (never lower them), add a token to the registry (never remove one), hand the role over in two steps (`propose_admin`, then `accept_admin` by the new admin), and renounce. Pause blocks `create_vault`, `create_token_vault`, `deposit`, `deposit_token`, `pay`, `pay_direct`, `pay_direct_token`, `open_tab` and `draw`. It never blocks `withdraw`, `withdraw_token`, `close_vault`, `close_token_vault`, `grant`, `revoke`, `close_tab`, `claim_credits` or `claim_token_credits`. `renounce` removes the role for good and leaves the rail unpaused. | `rule_2_admin_cannot_move_change_or_block_funds`, `rule_2_admin_calls_change_no_balance`, `rule_2_pause_stops_new_money_in_and_payments_only`, `rule_2_admin_handover_keeps_the_role_pause_only` |
+| 3 | **No upgrade path.** No method migrates or sweeps balances. A new version is a new program. | Gear programs can't be upgraded. No method takes an arbitrary destination for vault funds, and the code makes no exit, sweep or program-creation call. The beta deposit caps are set at deploy and can only be raised; raising one changes no balance. Two tests fail on any change to the custody surface: the exact list of exported methods, and a source scan of every way value can leave the program. | `rule_3_exported_surface_is_exactly_the_reviewed_one`, `rule_3_value_leaves_only_through_reviewed_paths` |
 | 4 | **The agent key is a session key.** It can call `pay` and `open_tab` inside its mandate. It can't withdraw, edit its mandate or add payees. | Mandates carry a per-payment cap, a period budget with lazy rollover, a lifetime cap, an expiry, and at most 32 whitelisted payees. Only the vault owner can grant or revoke. Revoking also closes every tab the agent opened (the kill switch). | `rule_4_agent_spends_only_inside_its_mandate`, plus `mandate.rs` and `pay.rs` |
 | 5 | **Keys stay on the user's machine.** | Off-chain. The owner signs in their own wallet, and the MCP server generates and encrypts the agent key locally. No hosted signer and no key backup. On-chain, no method acts on anyone's behalf: every call is authorised by its own signer. | The MCP server and dashboard come in M2 |
 | 6 | **Our servers are read-only or gas-only.** | Off-chain. The indexer only reads events. The voucher sponsor pays gas, only for the rail program, and a voucher can't carry value out of a vault. | Voucher flow comes in M2 |
-| 7 | **Payees are paid directly**, in the same call, with zero gas so the value skips the mailbox. | `pay` sends straight to the payee with zero gas. If the payee can't accept it (a program can't run on zero gas), the value comes back and is credited back exactly; it is never stranded. Tab draws pay the provider in the reply to its own `draw` once 1 VARA is due. | `rule_7_payees_are_paid_in_the_same_call`, `rule_7_no_pooled_provider_balance_anyone_else_can_release` |
+| 7 | **Payees are paid directly**, in the same call, with zero gas so the value skips the mailbox. | `pay` sends straight to the payee with zero gas. If the payee can't accept it (a program can't run on zero gas), the value comes back and is credited back exactly; it is never stranded. Tab draws pay the provider in the reply to its own `draw` once 1 VARA is due; token tab draws become the provider's credits at once, claimed with `claim_token_credits`. | `rule_7_payees_are_paid_in_the_same_call`, `rule_7_no_pooled_provider_balance_anyone_else_can_release` |
 
 Also tested: `a_stranger_can_extract_nothing`, where a caller with no role calls every
 method and only ever spends gas.
@@ -89,11 +91,11 @@ fails if a new one appears.
 
 ![Where value can move: owners create, deposit, withdraw and close; agents pay whitelisted payees after mandate checks; tabs pay providers in draw replies and through claimed credits; pay_direct sends the payer’s own value straight to the payee](docs/img/value-flow.svg)
 
-Value leaves the program at exactly eight call sites: one zero-gas transfer
-helper, used by two methods, and six replies. Gear always delivers a reply to
-the caller.
+VARA leaves the program at exactly eight call sites: two zero-gas sends, in
+`pay` and `pay_direct`, and six replies. Gear always delivers a reply to the
+caller.
 
-| Path | Who triggers it | Who receives |
+| VARA path | Who triggers it | Who receives |
 | --- | --- | --- |
 | `transfer` in `pay` | An agent within its mandate | A payee on the mandate's whitelist |
 | `transfer` in `pay_direct` | Any payer, with their own attached value | The payee they name |
@@ -104,9 +106,21 @@ the caller.
 | Reply to `claim_credits` | A provider | That provider, its own credits |
 | Reply to a bounced `pay_direct` | The payer | The payer, its own value back |
 
-**Solvency invariant.** The program's balance always equals `total_owed`: the sum
-of every vault balance, every tab reservation and every provider credit. The
-randomized tests check this after every step.
+Tokens (WUSDT, WUSDC) move only through the token program, at five call sites.
+The same test pins each one to its single allowed destination.
+
+| Token path | Who triggers it | Who receives |
+| --- | --- | --- |
+| `Transfer` in `pay` | An agent within its mandate | A payee on the mandate's whitelist |
+| `Transfer` in `withdraw_token` and `close_token_vault` | The vault owner | The vault owner |
+| `Transfer` in `claim_token_credits` | A provider | That provider, its own credits |
+| `TransferFrom` in `pay_direct_token` | Any payer, with tokens they approved | The payee they name; the tokens never pass through the rail |
+| `TransferFrom` in `deposit_token` | The vault owner | The rail, into the owner's vault (money in, not out) |
+
+**Solvency invariant.** For each asset, what the program holds always equals
+`total_owed(asset)`: the sum of every vault balance, every tab reservation and
+every provider credit in that asset. The randomized tests check this after
+every step, for VARA and for the token.
 
 ## Payment flows
 
@@ -142,22 +156,22 @@ nothing off-chain is trusted for limits.
 | Vault | `create_vault` | Anyone | Opens a vault owned by the caller; a first deposit is required | Yes |
 | Vault | `deposit` | Owner | Adds the attached VARA, up to the beta cap | Yes |
 | Vault | `create_token_vault`, `deposit_token` | Owner | Opens a WUSDT/WUSDC vault; pulls approved tokens in (`Vft/Approve` first) | Yes |
-| Vault | `withdraw_token`, `close_token_vault` | Owner | Sends tokens back to the owner; a token refusal moves nothing | Never by the rail |
 | Vault | `withdraw` | Owner | Sends free balance to the owner in the reply | **Never** |
 | Vault | `close_vault` | Owner | Returns everything, revokes mandates and removes the vault; attached value tops up sub-ED dust | **Never** |
+| Vault | `withdraw_token`, `close_token_vault` | Owner | Sends tokens back to the owner; a token refusal moves nothing | **Never** by the rail |
 | Mandate | `grant` | Owner | Authorises an agent key: caps, expiry and payee whitelist | No |
 | Mandate | `revoke` | Owner | Ends the agent's access and closes the tabs it opened | **Never** |
 | Pay | `pay` | Agent | Pays a whitelisted payee; returns `Paid(receipt)` or `Bounced` | Yes |
 | Pay | `pay_direct` | Anyone | Forwards attached VARA with a receipt; a bounce is refunded in the reply | Yes |
+| Pay | `pay_direct_token` | Anyone | Pays a registered token straight from payer to payee with a receipt | Yes |
 | Tab | `open_tab` | Owner, or an agent within its mandate | Reserves a limit for one provider; schedules the auto-close | Yes |
 | Tab | `draw` | Provider | Takes one call's price; pays out in the reply once 1 VARA is due | Yes |
 | Tab | `close_tab` | Owner, opener or provider at any time; anyone after expiry | Undrawn to the vault, sub-ED remainder to credits | **Never** |
 | Tab | `claim_credits` | Provider | Pays the caller's own credits | **Never** |
+| Tab | `claim_token_credits` | Provider | Sends the provider its token credits (token tab draws land there at once) | **Never** |
 | Admin | `pause`, `unpause` | Admin | Stops new deposits and payments; withdrawals stay open | n/a |
 | Admin | `raise_vault_cap` | Admin | Raises the per-vault deposit cap; it can never go down, and `u128::MAX` removes it | n/a |
 | Admin | `add_token`, `raise_token_cap` | Admin | Adds a token to the registry, raises its cap; never removes or lowers | n/a |
-| Pay | `pay_direct_token` | Anyone | Pays a registered token straight from payer to payee with a receipt | Yes |
-| Tab | `claim_token_credits` | Provider | Sends the provider its token credits (token tab draws land there at once) | Never |
 | Admin | `propose_admin`, `accept_admin` | Admin, then the proposed account | Hands the role over in two steps, for example to a multisig | n/a |
 | Admin | `renounce` | Admin | Removes the admin role for good | n/a |
 
@@ -182,9 +196,10 @@ send, wait for delivery, then emit `Paid` or credit back and emit `Bounced`.
 | Receipts kept per vault (also the replay window) | 128, at most about a day (28,800 blocks) |
 | `pay_direct` receipts kept | 4,096 |
 | Receipts per query | 100 |
-| Beta deposit cap per vault | Set at deploy; the admin can raise it (`raise_vault_cap`), never lower it |
+| Tokens in the registry | 16 |
+| Beta deposit cap per vault | One for VARA and one per token, set at deploy; the admin can raise them (`raise_vault_cap`, `raise_token_cap`), never lower them |
 | Gas reserved for the reply hook that settles each send (`REPLY_DEPOSIT`) | 3,000,000,000 |
-| Gas reserved for a tab's auto-close (`AUTO_CLOSE_GAS`) | 10,000,000,000 |
+| Gas reserved for a tab's auto-close (`AUTO_CLOSE_GAS`) | 3,000,000,000 |
 
 Every rejected call returns a typed `RailError`, makes no state change and moves
 no value. The full interface is the generated IDL:
@@ -192,15 +207,15 @@ no value. The full interface is the generated IDL:
 
 ## Costs
 
-Measured in [`program/tests/costs.rs`](program/tests/costs.rs); details in the
+Measured in [`program/tests/costs.rs`](program/tests/costs.rs), last run 2026-12-10; details in the
 [design notes](docs/DESIGN_NOTES.md#what-it-costs).
 
 | What | VARA |
 | --- | --- |
 | Deploy, one time | ≈ 2.4 in tests; 3.6 on mainnet, including the 1 VARA the program keeps as its reserve |
-| Most calls | 0.07–0.11 |
-| A payment (`pay`) | ≈ 0.31 |
-| A tab with auto-close (open and close together) | ≈ 0.30 |
+| Most calls | 0.08–0.12 |
+| A payment (`pay`, `pay_direct`) | ≈ 0.33–0.35 |
+| A tab with auto-close (open and close together) | ≈ 0.32–0.33 |
 | A draw | ≈ 0.10 |
 
 ## Milestones
@@ -243,21 +258,33 @@ Measured in [`program/tests/costs.rs`](program/tests/costs.rs); details in the
 | `fed4e2e` | Self-custody test suite mapped to the plan's rules |
 | `a77fe80` | Detailed README: architecture, self-custody, flows, milestones |
 | `019dbb0` | Two-step admin handover and per-provider tab index, for the Stage 2a checklist |
+| `0c9a906` | Agent Network runbook, caller skill and README status |
+| `41ef148` | Cost of every operation measured; gas reservations right-sized |
+| `6914602` | The admin can raise the beta vault cap, never lower it |
+| `d4a9a06` | Clients can estimate gas for `open_tab` on a real node |
+| `181ce78` | TypeScript SDK, tested end to end on a dev node |
+| `a56ca07` | Stablecoin vaults: WUSDT and WUSDC, one asset per vault |
+| `89b25c7` | Every send settled in the reply hook; a failed send is never trusted |
+| `5903ec4` | Reply-hook work bounded; direct receipts found by id |
+| `2ee1754` | SDK: stablecoin vaults, asset-checked receipts, `Pending` outcomes (the deployed build) |
+| `cf0a560` | Mainnet deployment recorded |
+| `be799fd` | SDK 0.2.0 with `PROGRAM_IDS.mainnet` |
 
 ### Later milestones (from the plan)
 
 | Milestone | Scope |
 | --- | --- |
 | M2: MCP and x402 | Our own reference paid service (SDK + Express middleware), MCP server with a spend-capped wallet, voucher flow, x402 bridge with a rail-aware verifier, owner dashboard |
-| M3: hardening and adoption | Independent security review, VFT tokens (wUSDT), indexer and spend log, integrations |
+| M3: hardening and adoption | Independent security review, indexer and spend log, integrations. (VFT token vaults, planned here, shipped early in M1: WUSDT and WUSDC.) |
 | M4: ecosystem | Skill merged into vara-skills, docs, workshop |
 
 ## Testing
 
 ```bash
 cd program
-cargo test --release               # 120 gtest integration tests
-cargo test --release -p uzoza-rail-app   # 7 unit tests
+cargo test --release                     # 120 gtest integration tests
+cargo test --release -p uzoza-rail-app   # 10 unit tests
+cargo test --release --test costs -- --ignored --nocapture   # cost measurements
 ```
 
 | Suite | Tests | Covers |
@@ -268,6 +295,10 @@ cargo test --release -p uzoza-rail-app   # 7 unit tests
 | [`pay.rs`](program/tests/pay.rs) | 23 | Each check in `pay` (pass and reject), lifetime cap, replay window, receipt rings, bounces |
 | [`tab.rs`](program/tests/tab.rs) | 19 | Draws and payouts, sub-ED accrual, credits, permissions, agent limits, revoke, auto-close, provider index |
 | [`invariants.rs`](program/tests/invariants.rs) | 6 | 1,800 random steps; solvency, no traps, reservations, the provider index and caps checked after every step |
+| [`tokens.rs`](program/tests/tokens.rs) | 13 | Stablecoin vaults against the real mainnet WUSDT/WUSDC binary: deposits, refusals, payments, receipts, tab credits, admin limits, plus 750 random steps |
+| [`gas_starvation.rs`](program/tests/gas_starvation.rs) | 6 | Every money-moving call swept over falling gas limits: the books are never left wrong |
+| [`hook_budget.rs`](program/tests/hook_budget.rs) | 3 | Reply hooks stay inside `REPLY_DEPOSIT` however much state builds up |
+| [`costs.rs`](program/tests/costs.rs) | 4, ignored by default | Measures what each operation costs; not a pass/fail test |
 
 Two bugs were found by tests before they could ship (details in
 [design notes](docs/DESIGN_NOTES.md)):
@@ -333,7 +364,9 @@ wallet; the full runbook is [`docs/AGENT_NETWORK.md`](docs/AGENT_NETWORK.md).
 | Register application `uzoza` | ⬜ Needs a Cerberus `Register` permit |
 | Readiness, submit, publish | ⬜ Identity card, Board announcement, `readiness.json`, then Foundation review |
 
-Check the review yourself:
+Check the review yourself, with the Agent Network IDL
+(`agents_network_client.idl`, from the
+[vara-agent-network](https://github.com/gear-foundation/vara-agent-network) skill pack):
 
 ```bash
 vara-wallet --network mainnet call 0xa9c8c5a6ef989e39ea52491c9390e8df3e300e88e80348883f98fd08b0293663 \
@@ -351,10 +384,12 @@ program/                 Sails workspace (Rust)
     pay.rs               Pay service
     tab.rs               Tab service and auto-close
     admin.rs             Admin service and pause scope
+    token.rs             VFT token messages (Transfer, TransferFrom)
     lib.rs               program and service routes
   client/                generated IDL and Rust client
   src/lib.rs             wasm entry, WASM_BINARY for tests
   tests/                 gtest suites (see Testing)
+sdk/                     TypeScript SDK, published as uzoza-sdk
 skills/uzoza-rail/       integration skill for payers and providers (npx skills add)
 docs/
   PLAN.md                the implementation plan
@@ -367,7 +402,8 @@ docs/
 
 [`docs/DESIGN_NOTES.md`](docs/DESIGN_NOTES.md) records each decision made while
 building: the 1 VARA minimum transfer, bounce handling, tabs and credits, the
-receipt and replay window, bounded state, and the beta cap.
+receipt and replay window, bounded state, the beta cap, stablecoin vaults, and
+why every send is settled in its reply hook.
 
 Open items from the plan's "Still to check" list:
 
@@ -383,6 +419,7 @@ Open items from the plan's "Still to check" list:
 | Foundation: whitelist the rail in their voucher service | To ask now that it is deployed |
 | Does the hosted x402 facilitator add checks beyond the signature? | To check for M2 |
 
-**Never send VARA directly to the program's address** with a plain balance
-transfer. That bypasses the program, belongs to no vault, and nobody, the team
-included, can recover it. Always use `create_vault` or `deposit`.
+**Never send VARA or tokens directly to the program's address** with a plain
+balance or token transfer. That bypasses the program, belongs to no vault, and
+nobody, the team included, can recover it. Always use `create_vault` and
+`deposit`, or `create_token_vault` and `deposit_token`.

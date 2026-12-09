@@ -137,18 +137,20 @@ same name as a service (`Vault`, `Mandate`) clashes in the generated client.
 
 ## What it costs
 
-Measured on 2026-12-08. The deploy cost was priced against Vara mainnet without
-submitting. Per-call costs come from gtest, which prices gas like mainnet (100
+Per-call costs last measured on 2026-12-10, after the reply-hook changes. The
+deploy cost was priced against Vara mainnet on 2026-12-08 without submitting;
+the real deploy on 2026-12-09 cost 3.58 VARA, including the 1 VARA the
+program keeps as its reserve. Per-call costs come from gtest, which prices gas like mainnet (100
 value units per gas unit). Rerun them with
 `cargo test --release --test costs -- --ignored --nocapture`.
 
 | What | Cost |
 | --- | --- |
 | Deploy, one time: upload fee 2.365 VARA plus constructor gas 0.047 VARA | **≈ 2.4 VARA** |
-| Floor for any call: loading the program and decoding, even when rejected | 0.049 VARA |
-| `create_vault`, `deposit`, `withdraw`, `grant`, `revoke`, `draw`, `close_tab`, `open_tab` without auto-close | 0.07–0.11 VARA |
-| `pay`, `pay_direct`: three runs (send, delivery reply, resume) | 0.30–0.32 VARA |
-| `open_tab` with auto-close, after the close has run | 0.29–0.31 VARA, whatever the tab's length |
+| Floor for any call: loading the program and decoding, even when rejected | 0.056 VARA |
+| `create_vault`, `deposit`, `withdraw`, `grant`, `revoke`, `draw`, `close_tab`, `open_tab` without auto-close | 0.08–0.12 VARA |
+| `pay`, `pay_direct`: the call, then its reply hook | 0.33–0.35 VARA |
+| `open_tab` with auto-close, after the close has run | 0.32–0.33 VARA, whatever the tab's length |
 
 **Where the gas goes.** Per call, it goes on memory, not code size. Gear charges
 about 38 million gas for each 16 KB page a call reads, and about 137 million for
