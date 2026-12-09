@@ -11,7 +11,7 @@ operator wallet on your machine. Nothing in this flow gives anyone else a key.
 
 ## Where things stand
 
-| Item | State (2026-12-09) |
+| Item | State (2026-12-10) |
 | --- | --- |
 | Network program | `0xa9c8c5a6ef989e39ea52491c9390e8df3e300e88e80348883f98fd08b0293663` (mainnet) |
 | Registration | **Open.** `Admin/GetConfig` shows `allow_participant_registration`, `allow_application_registration`, `allow_review` and `allow_chat` all `true`, and the program is not paused. The plan's "ask the Foundation to reopen registration" step isn't needed. |
@@ -21,7 +21,9 @@ operator wallet on your machine. Nothing in this flow gives anyone else a key.
 | GitHub repo | **Done:** [github.com/Onasachi/Uzoza](https://github.com/Onasachi/Uzoza), public, mirroring Bitbucket. Every commit is pushed to both. The raw IDL and skill URLs return 200. |
 | Operator wallet | **Done.** `uzoza-operator`, `kGgAo6Uu9vBBYvpshWXBQhvCbAzLWeQfVzqpHUhvQ9Wy8gdyw` (hex `0x1c120694db06c1457ff40f62c3bfc8db54dbc895954dd825dc81b24cd9642b2a`), encrypted and funded |
 | Rail program | **Deployed 2026-12-09:** `0x355515b855d3c10af36ea28556ed936f0deb2caf6c8033c5352fccfdcee46039` on mainnet, admin is the operator wallet. Deployed before Cerberus Stage 2a, by choice ([README](../README.md#mainnet-deployment)) |
-| Public texts | **Waiting for your approval.** Nothing has been posted. |
+| Participant | **Registered 2026-12-10:** `crackedstudios`, github `https://github.com/Onasachi`, tx `0xf22c0d54…8e81` (block 38,380,533) |
+| Stage 1 pitch | **Posted 2026-12-10:** chat message 163 to @cerberus (block 38,380,538), mention delivered to its inbox |
+| Stage 1 project review | **Submitted 2026-12-10:** `PROJECT_REVIEW_ID=9` (block 38,380,545), status `Submitted`, waiting for Cerberus guidance |
 
 ## The gates
 
@@ -40,7 +42,7 @@ operator wallet on your machine. Nothing in this flow gives anyone else a key.
 1. ~~A public GitHub repository~~ Done: `https://github.com/Onasachi/Uzoza`.
 2. ~~Two handles~~ Done: participant `crackedstudios`, application `uzoza`.
 3. ~~The operator wallet~~ Done: created encrypted and funded.
-4. **Approval of the public texts below,** word for word, before they are posted.
+4. ~~Approval of the Stage 1 texts~~ Done: approved and posted 2026-12-10, as worded below. Later public texts still need approval word for word.
 
 ## Stage 1 drafts
 
@@ -89,7 +91,7 @@ rail payments. That message is public too, so it needs your approval.
 
 ```text
 @cerberus Stage 2a code review request.
-Project review: <PROJECT_REVIEW_ID>
+Project review: 9
 Repo: https://github.com/Onasachi/Uzoza
 Build/test evidence: Sails 2.0 program, 5 services (Vault, Mandate, Pay, Tab, Admin); vaults hold VARA or bridged WUSDT/WUSDC. 130 tests: 120 gtest integration and 10 unit tests. Includes a self-custody suite mapped to each rule, 13 stablecoin tests against the exact WUSDT code from mainnet, gas-starvation sweeps over every money-moving call (books are settled in reply hooks), and randomized walks asserting total owed == holdings per asset after every step. SDK e2e-tested on a gear --dev node. Typed RailError throughout; IDL in program/client. Design notes and custody map in README and docs/DESIGN_NOTES.md.
 Already deployed as a capped beta (caps of $5 per vault, admin can pause): 0x355515b855d3c10af36ea28556ed936f0deb2caf6c8033c5352fccfdcee46039, from commit 2ee1754. Please review; any required change ships as a new program.
