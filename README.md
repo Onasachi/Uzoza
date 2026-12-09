@@ -17,7 +17,8 @@ rules that guarantee it are enforced by the program and covered by tests. See
 | --- | --- |
 | Spec | [Implementation plan](docs/PLAN.md), mirroring the plan doc |
 | Source | [github.com/Onasachi/Uzoza](https://github.com/Onasachi/Uzoza), the public home for the Agent Network and Cerberus review, mirrored to [bitbucket.org/crackedstudios/uzoza-rail](https://bitbucket.org/crackedstudios/uzoza-rail) |
-| Status | M1 core rail: on-chain program complete and tested; mainnet beta, SDK and reference service next ([Milestones](#milestones)) |
+| Status | M1 core rail: **live on Vara mainnet** as a capped beta (deployed 2026-12-09); Cerberus review and reference service next ([Milestones](#milestones)) |
+| Mainnet program | [`0x355515b855d3c10af36ea28556ed936f0deb2caf6c8033c5352fccfdcee46039`](#mainnet-deployment) |
 | Program | Rust, [Sails 2.0](https://github.com/gear-tech/sails), Vara L1 |
 | Tests | 130: 120 gtest integration and 10 unit tests. They include 13 stablecoin tests against the real WUSDT/WUSDC code from mainnet, gas-starvation sweeps over every money-moving call, hook gas-budget tests, and 2,550 randomized steps with invariants checked after every one |
 | Agent Network | Registration is open; runbook and drafts in [`docs/AGENT_NETWORK.md`](docs/AGENT_NETWORK.md); integration skill in [`skills/uzoza-rail`](skills/uzoza-rail/SKILL.md) |
@@ -268,7 +269,7 @@ Measured in [`program/tests/costs.rs`](program/tests/costs.rs); details in the
 
 | What | VARA |
 | --- | --- |
-| Deploy, one time | ≈ 2.4 |
+| Deploy, one time | ≈ 2.4 in tests; 3.6 on mainnet, including the 1 VARA the program keeps as its reserve |
 | Most calls | 0.07–0.11 |
 | A payment (`pay`) | ≈ 0.31 |
 | A tab with auto-close (open and close together) | ≈ 0.30 |
@@ -293,9 +294,9 @@ Measured in [`program/tests/costs.rs`](program/tests/costs.rs); details in the
 | TypeScript SDK (`sdk/`): typed calls, dry run before signing, safe retries, voucher gas, live receipts | ✅ Built; 31 unit and 36 end-to-end tests on a dev node. Publishing to npm needs your npm account |
 | Our own reference paid service | ⬜ Next |
 | Cerberus Stage 1 (idea) | ⬜ Pitch and review text drafted; needs a GitHub repo and the operator wallet ([runbook](docs/AGENT_NETWORK.md)) |
-| Cerberus Stage 2a (code review) | ⬜ After Stage 1 `Proceed`; request drafted |
+| Cerberus Stage 2a (code review) | ⬜ After Stage 1 `Proceed`; request drafted. The program is already live, so a finding that needs a code change means deploying a new program |
 | Stablecoin vaults: WUSDT and WUSDC, one asset per vault, add-only token registry ([design](docs/DESIGN_NOTES.md#stablecoin-vaults-wusdt-wusdc)) | ✅ Done: 13 tests on the real mainnet token code |
-| Capped mainnet beta deploy | ⬜ After Stage 2a approval; needs a funded deployer key and a chosen cap (about $50 of VARA) |
+| Capped mainnet beta deploy | ✅ Done 2026-12-09: caps of 15,000 VARA, 5 WUSDT and 5 WUSDC per vault ([details](#mainnet-deployment)). Deployed before the Cerberus review, by choice |
 | Registration on the Agent Network | ⬜ Registration is open (checked 2026-12-08); `RegisterApplication` needs a Cerberus permit after deploy |
 
 ### What the commits delivered
@@ -364,8 +365,30 @@ cargo build --release                          # wasm in target/wasm32-gear/rele
 cargo build --release -p uzoza-rail-client     # regenerates the IDL and Rust client
 ```
 
-The constructor is `New(vault_cap: u128)`. The deployer becomes the admin (pause,
-and raise the deposit cap) and should renounce once the beta ends.
+The constructor is `New(vault_cap: u128, tokens: Vec<TokenInfo>)`. `vault_cap`
+is the per-vault cap for VARA vaults; each `TokenInfo { token, vault_cap }`
+registers a token with its own per-vault cap. The deployer becomes the admin
+(pause, raise caps, add tokens) and should renounce once the beta ends.
+
+## Mainnet deployment
+
+| | |
+| --- | --- |
+| Program id | `0x355515b855d3c10af36ea28556ed936f0deb2caf6c8033c5352fccfdcee46039` |
+| Code id | `0x7fbd38b314e1a9533ab3d3e228715125189631bd53b5e2d6f0fe8a26fd79b19e` |
+| Deployed | 2026-12-09, block 38,380,156, tx `0x5eecf30a22bfc687b2fed443f5b14c6a1ef3982b79e24a90e745664ae6d6ee9f` |
+| Source | commit `2ee1754`, `target/wasm32-gear/release/uzoza_rail.opt.wasm` |
+| Admin | operator wallet `kGgAo6Uu9vBBYvpshWXBQhvCbAzLWeQfVzqpHUhvQ9Wy8gdyw` |
+| VARA vault cap | 15,000 VARA (about $5 on 2026-12-08) |
+| Token vault caps | WUSDT `0x4255ff4a…6243e`: 5,000,000 units ($5). WUSDC `0xd1de816d…71b6a`: 5,000,000 units ($5) |
+| Rent | None: the program's expiration is block 4,294,967,295 (the u32 maximum) |
+
+The settings above were read back from the live program with `Admin/Config`:
+
+```bash
+vara-wallet --network mainnet call 0x355515b855d3c10af36ea28556ed936f0deb2caf6c8033c5352fccfdcee46039 \
+  Admin/Config --idl program/client/uzoza_rail_client.idl
+```
 
 ## Repository layout
 
@@ -403,10 +426,10 @@ Open items from the plan's "Still to check" list:
 | Audit fixes: tab rules, lifetime cap, pause scope, payout tracking | **Done** |
 | Audit fix: dashboard signing | Pending (dashboard is M2) |
 | `pay_and_call` for provider programs that charge through attached value | Pending. Until then, provider programs use tabs, which pay in the reply; `pay` to a program bounces safely. |
-| Is program rent enforced on mainnet? | To check before deploy |
-| Admin key: one key or a multisig, and the renounce date | To decide before deploy; a multisig can take the role with `propose_admin` / `accept_admin` |
+| Is program rent enforced on mainnet? | **Answered.** Not for this program: on creation its expiration was set to the u32 maximum block |
+| Admin key: one key or a multisig, and the renounce date | One key for now: the operator wallet. A multisig or the main wallet can take the role with `propose_admin` / `accept_admin`; renounce date still to set |
 | Foundation: reopen registration | **Not needed.** Registration is open (checked 2026-12-08) |
-| Foundation: whitelist the rail in their voucher service | To ask after deploy |
+| Foundation: whitelist the rail in their voucher service | To ask now that it is deployed |
 | Does the hosted x402 facilitator add checks beyond the signature? | To check for M2 |
 
 **Never send VARA directly to the program's address** with a plain balance
