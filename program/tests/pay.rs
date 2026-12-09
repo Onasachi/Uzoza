@@ -630,7 +630,7 @@ async fn total_owed_equals_program_balance_after_payments() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        ctx.as_(ADMIN).admin().total_owed().await.unwrap(),
+        ctx.as_(ADMIN).admin().total_owed(uzoza_rail_client::admin::Asset::Vara).await.unwrap(),
         94 * VARA
     );
     ctx.assert_solvent().await;

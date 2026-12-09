@@ -44,14 +44,16 @@ impl<E: sails_rs::client::GearEnv> UzozaRailClient
 }
 pub trait UzozaRailClientCtors {
     type Env: sails_rs::client::GearEnv + sails_rs::client::EnvWithCtor;
-    /// Deploys the rail. The deployer becomes admin (pause, raise the cap).
-    /// `vault_cap` is the beta per-vault deposit cap. The admin can raise it
-    /// with `Admin/RaiseVaultCap`, never lower it.
+    /// Deploys the rail. The deployer becomes admin (pause, raise caps, add
+    /// tokens). `vault_cap` is the beta per-vault cap for VARA vaults;
+    /// `tokens` are the accepted tokens with their per-vault caps. Caps can
+    /// only be raised and tokens only added, never removed.
     #[allow(clippy::new_ret_no_self)]
     #[allow(clippy::wrong_self_convention)]
     fn new(
         self,
         vault_cap: u128,
+        tokens: Vec<TokenInfo>,
     ) -> sails_rs::client::PendingCtor<UzozaRailClientProgram, io::New, Self::Env>;
 }
 
@@ -62,19 +64,38 @@ impl<E: sails_rs::client::GearEnv + sails_rs::client::EnvWithCtor> UzozaRailClie
     fn new(
         self,
         vault_cap: u128,
+        tokens: Vec<TokenInfo>,
     ) -> sails_rs::client::PendingCtor<UzozaRailClientProgram, io::New, Self::Env> {
-        self.pending_ctor((vault_cap,))
+        self.pending_ctor((vault_cap, tokens))
     }
 }
 
 pub mod io {
     use super::*;
-    sails_rs::io_struct_impl!(New (vault_cap: u128) -> (), 0);
+    sails_rs::io_struct_impl!(New (vault_cap: u128, tokens: Vec<super::TokenInfo>) -> (), 0);
+}
+/// A token the rail accepts.
+#[sails_rs::sails_type(crate = sails_rs)]
+#[derive(PartialEq, Clone, Debug)]
+pub struct TokenInfo {
+    pub token: ActorId,
+    /// Per-vault deposit cap in the token's smallest unit. Raise-only.
+    pub vault_cap: u128,
 }
 
 pub mod vault {
     use super::*;
 
+    /// What a vault holds. Every amount on a vault, its mandates, tabs and
+    /// receipts is in this asset's smallest unit.
+    #[sails_rs::sails_type(crate = sails_rs)]
+    #[derive(PartialEq, Clone, Debug)]
+    pub enum Asset {
+        /// Native VARA (12 decimals).
+        Vara,
+        /// A registered VFT token program, such as WUSDT or WUSDC.
+        Token(ActorId),
+    }
     /// Business errors returned to callers. A call that returns one of these
     /// makes no state change and moves no value.
     #[sails_rs::sails_type(crate = sails_rs)]
@@ -161,12 +182,45 @@ pub mod vault {
         /// The new deposit cap is not above the current one. The cap can only
         /// go up.
         CapNotRaised,
+        /// The call is for a different asset than the vault holds (a VARA call
+        /// on a token vault, or the reverse).
+        WrongAsset,
+        /// The token is not in the rail's registry.
+        TokenNotAllowed,
+        /// The token is already in the registry.
+        TokenAlreadyAdded,
+        /// The registry already holds the maximum number of tokens.
+        TooManyTokens,
     }
-    /// One owner's pot of VARA.
+    /// What `close_token_vault` did.
+    #[sails_rs::sails_type(crate = sails_rs)]
+    #[derive(PartialEq, Clone, Debug)]
+    pub enum TokenClose {
+        /// The balance was sent to the owner and the vault is closed.
+        Closed { returned: u128 },
+        /// The balance was sent, but a deposit arrived meanwhile, so the vault
+        /// stays open. Close it again.
+        Emptied { returned: u128 },
+        /// The token refused; the vault is unchanged.
+        Failed { balance: u128 },
+    }
+    /// What a token deposit or withdrawal did.
+    #[sails_rs::sails_type(crate = sails_rs)]
+    #[derive(PartialEq, Clone, Debug)]
+    pub enum TokenMove {
+        /// The tokens moved. `balance` is the vault's free balance after.
+        Done { balance: u128 },
+        /// The token refused (no allowance or balance, or the token is paused).
+        /// Nothing moved; `balance` is unchanged.
+        Failed { balance: u128 },
+    }
+    /// One owner's pot of a single asset.
     #[sails_rs::sails_type(crate = sails_rs)]
     #[derive(PartialEq, Clone, Debug)]
     pub struct VaultInfo {
         pub owner: ActorId,
+        /// The vault's asset, fixed at creation.
+        pub asset: Asset,
         /// Free balance: what can be paid out or withdrawn right now.
         pub balance: u128,
         /// Amount reserved in open tabs, including drawn but unsettled amounts.
@@ -174,11 +228,21 @@ pub mod vault {
         /// Amount sent to payees whose delivery is not yet confirmed. It is
         /// re-credited to `balance` if the transfer bounces.
         pub in_flight: u128,
+        /// Token deposits requested from the owner but not yet confirmed by the
+        /// token. Not owned by the rail until confirmed; counts toward the cap.
+        pub pending_in: u128,
     }
 
     pub trait Vault {
         type Env: sails_rs::client::GearEnv;
-        /// Closes the vault, revokes every mandate on it and returns the whole
+        /// Closes a token vault: sends its whole balance to the owner, revokes
+        /// every mandate and removes the vault. Owner only, never pausable. The
+        /// vault must have no open tabs and nothing in flight or pending.
+        fn close_token_vault(
+            &mut self,
+            vault_id: u64,
+        ) -> sails_rs::client::PendingCall<io::CloseTokenVault, Self::Env>;
+        /// Closes a VARA vault, revokes every mandate on it and returns the whole
         /// remaining balance to the owner in the reply.
         ///
         /// Owner only, never pausable. The vault must have no open tabs and no
@@ -189,14 +253,31 @@ pub mod vault {
             &mut self,
             vault_id: u64,
         ) -> sails_rs::client::PendingCall<io::CloseVault, Self::Env>;
-        /// Opens a vault owned by the caller, funded with the attached VARA.
+        /// Opens an empty vault for a registered `token`, owned by the caller.
+        /// Fund it with `deposit_token`. Pausable.
+        fn create_token_vault(
+            &mut self,
+            token: ActorId,
+        ) -> sails_rs::client::PendingCall<io::CreateTokenVault, Self::Env>;
+        /// Opens a VARA vault owned by the caller, funded with the attached VARA.
         /// A first deposit is required. Pausable.
         fn create_vault(&mut self) -> sails_rs::client::PendingCall<io::CreateVault, Self::Env>;
-        /// Adds the attached VARA to the vault. Owner only. Pausable.
+        /// Adds the attached VARA to a VARA vault. Owner only. Pausable.
         fn deposit(
             &mut self,
             vault_id: u64,
         ) -> sails_rs::client::PendingCall<io::Deposit, Self::Env>;
+        /// Pulls `amount` of the vault's token from the owner into the vault.
+        /// The owner first approves the rail for at least `amount` with the
+        /// token's `Vft/Approve`. Owner only. Pausable.
+        ///
+        /// If the token refuses (no allowance, too little balance, token
+        /// paused), nothing moves and the result is `Failed`.
+        fn deposit_token(
+            &mut self,
+            vault_id: u64,
+            amount: u128,
+        ) -> sails_rs::client::PendingCall<io::DepositToken, Self::Env>;
         /// One vault, if it exists.
         fn vault(&self, vault_id: u64) -> sails_rs::client::PendingCall<io::Vault, Self::Env>;
         /// All vaults owned by `owner`.
@@ -204,7 +285,7 @@ pub mod vault {
             &self,
             owner: ActorId,
         ) -> sails_rs::client::PendingCall<io::VaultsOf, Self::Env>;
-        /// Sends `amount` of the vault's free balance to the owner.
+        /// Sends `amount` of a VARA vault's free balance to the owner.
         ///
         /// Owner only. Works at all times, including while the program is paused.
         /// The value travels in the reply, so it can only ever reach the caller,
@@ -214,22 +295,44 @@ pub mod vault {
             vault_id: u64,
             amount: u128,
         ) -> sails_rs::client::PendingCall<io::Withdraw, Self::Env>;
+        /// Sends `amount` of a token vault's free balance to the owner.
+        ///
+        /// Owner only, never pausable by the rail. The token itself can refuse
+        /// (for example if its own admin paused it); then nothing moves and the
+        /// result is `Failed`.
+        fn withdraw_token(
+            &mut self,
+            vault_id: u64,
+            amount: u128,
+        ) -> sails_rs::client::PendingCall<io::WithdrawToken, Self::Env>;
     }
 
     pub struct VaultImpl;
 
     impl sails_rs::client::Identifiable for VaultImpl {
         const INTERFACE_ID: sails_rs::InterfaceId =
-            sails_rs::InterfaceId::from_bytes_8([9, 147, 60, 176, 169, 179, 172, 126]);
+            sails_rs::InterfaceId::from_bytes_8([224, 26, 72, 74, 59, 221, 99, 181]);
     }
 
     impl<E: sails_rs::client::GearEnv> Vault for sails_rs::client::Service<VaultImpl, E> {
         type Env = E;
+        fn close_token_vault(
+            &mut self,
+            vault_id: u64,
+        ) -> sails_rs::client::PendingCall<io::CloseTokenVault, Self::Env> {
+            self.pending_call((vault_id,))
+        }
         fn close_vault(
             &mut self,
             vault_id: u64,
         ) -> sails_rs::client::PendingCall<io::CloseVault, Self::Env> {
             self.pending_call((vault_id,))
+        }
+        fn create_token_vault(
+            &mut self,
+            token: ActorId,
+        ) -> sails_rs::client::PendingCall<io::CreateTokenVault, Self::Env> {
+            self.pending_call((token,))
         }
         fn create_vault(&mut self) -> sails_rs::client::PendingCall<io::CreateVault, Self::Env> {
             self.pending_call(())
@@ -239,6 +342,13 @@ pub mod vault {
             vault_id: u64,
         ) -> sails_rs::client::PendingCall<io::Deposit, Self::Env> {
             self.pending_call((vault_id,))
+        }
+        fn deposit_token(
+            &mut self,
+            vault_id: u64,
+            amount: u128,
+        ) -> sails_rs::client::PendingCall<io::DepositToken, Self::Env> {
+            self.pending_call((vault_id, amount))
         }
         fn vault(&self, vault_id: u64) -> sails_rs::client::PendingCall<io::Vault, Self::Env> {
             self.pending_call((vault_id,))
@@ -256,16 +366,27 @@ pub mod vault {
         ) -> sails_rs::client::PendingCall<io::Withdraw, Self::Env> {
             self.pending_call((vault_id, amount))
         }
+        fn withdraw_token(
+            &mut self,
+            vault_id: u64,
+            amount: u128,
+        ) -> sails_rs::client::PendingCall<io::WithdrawToken, Self::Env> {
+            self.pending_call((vault_id, amount))
+        }
     }
 
     pub mod io {
         use super::*;
-        sails_rs::io_struct_impl!(CloseVault (vault_id: u64) -> u128 | super::RailError, 0, <super::VaultImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(CreateVault () -> u64 | super::RailError, 1, <super::VaultImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(Deposit (vault_id: u64) -> u128 | super::RailError, 2, <super::VaultImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(Vault (vault_id: u64) -> super::Option<super::VaultInfo, >, 3, <super::VaultImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(VaultsOf (owner: ActorId) -> Vec<(u64, super::VaultInfo, )>, 4, <super::VaultImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(Withdraw (vault_id: u64, amount: u128) -> u128 | super::RailError, 5, <super::VaultImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(CloseTokenVault (vault_id: u64) -> super::TokenClose | super::RailError, 0, <super::VaultImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(CloseVault (vault_id: u64) -> u128 | super::RailError, 1, <super::VaultImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(CreateTokenVault (token: ActorId) -> u64 | super::RailError, 2, <super::VaultImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(CreateVault () -> u64 | super::RailError, 3, <super::VaultImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(Deposit (vault_id: u64) -> u128 | super::RailError, 4, <super::VaultImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(DepositToken (vault_id: u64, amount: u128) -> super::TokenMove | super::RailError, 5, <super::VaultImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(Vault (vault_id: u64) -> super::Option<super::VaultInfo, >, 6, <super::VaultImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(VaultsOf (owner: ActorId) -> Vec<(u64, super::VaultInfo, )>, 7, <super::VaultImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(Withdraw (vault_id: u64, amount: u128) -> u128 | super::RailError, 8, <super::VaultImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(WithdrawToken (vault_id: u64, amount: u128) -> super::TokenMove | super::RailError, 9, <super::VaultImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -278,14 +399,15 @@ pub mod vault {
             Closed {
                 vault_id: u64,
                 owner: ActorId,
-                /// Value returned to the owner: the remaining balance plus any
-                /// value attached to the close call.
+                /// Amount returned to the owner: the remaining balance, plus any
+                /// VARA attached to the close call.
                 returned: u128,
             },
             #[codec(index = 1)]
             Created {
                 vault_id: u64,
                 owner: ActorId,
+                asset: Asset,
                 amount: u128,
             },
             #[codec(index = 2)]
@@ -294,7 +416,15 @@ pub mod vault {
                 amount: u128,
                 balance: u128,
             },
+            /// A token deposit or withdrawal did not go through; nothing moved and
+            /// the vault is as it was.
             #[codec(index = 3)]
+            TokenTransferFailed {
+                vault_id: u64,
+                amount: u128,
+                deposit: bool,
+            },
+            #[codec(index = 4)]
             Withdrawn {
                 vault_id: u64,
                 to: ActorId,
@@ -309,7 +439,8 @@ pub mod vault {
                     Self::Closed { .. } => 0,
                     Self::Created { .. } => 1,
                     Self::Deposited { .. } => 2,
-                    Self::Withdrawn { .. } => 3,
+                    Self::TokenTransferFailed { .. } => 3,
+                    Self::Withdrawn { .. } => 4,
                 }
             }
         }
@@ -337,6 +468,16 @@ pub mod vault {
 pub mod mandate {
     use super::*;
 
+    /// What a vault holds. Every amount on a vault, its mandates, tabs and
+    /// receipts is in this asset's smallest unit.
+    #[sails_rs::sails_type(crate = sails_rs)]
+    #[derive(PartialEq, Clone, Debug)]
+    pub enum Asset {
+        /// Native VARA (12 decimals).
+        Vara,
+        /// A registered VFT token program, such as WUSDT or WUSDC.
+        Token(ActorId),
+    }
     /// What an agent key may spend from one vault.
     #[sails_rs::sails_type(crate = sails_rs)]
     #[derive(PartialEq, Clone, Debug)]
@@ -471,6 +612,15 @@ pub mod mandate {
         /// The new deposit cap is not above the current one. The cap can only
         /// go up.
         CapNotRaised,
+        /// The call is for a different asset than the vault holds (a VARA call
+        /// on a token vault, or the reverse).
+        WrongAsset,
+        /// The token is not in the rail's registry.
+        TokenNotAllowed,
+        /// The token is already in the registry.
+        TokenAlreadyAdded,
+        /// The registry already holds the maximum number of tokens.
+        TooManyTokens,
     }
     /// How a closed tab's funds were split.
     #[sails_rs::sails_type(crate = sails_rs)]
@@ -478,6 +628,7 @@ pub mod mandate {
     pub struct TabSettlement {
         pub tab_id: u64,
         pub vault_id: u64,
+        pub asset: Asset,
         pub provider: ActorId,
         pub drawn: u128,
         /// Undrawn amount, back in the vault's free balance.
@@ -532,7 +683,7 @@ pub mod mandate {
 
     impl sails_rs::client::Identifiable for MandateImpl {
         const INTERFACE_ID: sails_rs::InterfaceId =
-            sails_rs::InterfaceId::from_bytes_8([78, 221, 232, 5, 11, 214, 96, 76]);
+            sails_rs::InterfaceId::from_bytes_8([202, 236, 51, 31, 88, 88, 116, 27]);
     }
 
     impl<E: sails_rs::client::GearEnv> Mandate for sails_rs::client::Service<MandateImpl, E> {
@@ -635,6 +786,16 @@ pub mod mandate {
 pub mod pay {
     use super::*;
 
+    /// What a vault holds. Every amount on a vault, its mandates, tabs and
+    /// receipts is in this asset's smallest unit.
+    #[sails_rs::sails_type(crate = sails_rs)]
+    #[derive(PartialEq, Clone, Debug)]
+    pub enum Asset {
+        /// Native VARA (12 decimals).
+        Vara,
+        /// A registered VFT token program, such as WUSDT or WUSDC.
+        Token(ActorId),
+    }
     /// What happened to a payment once the rail has heard back from the payee.
     #[sails_rs::sails_type(crate = sails_rs)]
     #[derive(PartialEq, Clone, Debug)]
@@ -732,6 +893,15 @@ pub mod pay {
         /// The new deposit cap is not above the current one. The cap can only
         /// go up.
         CapNotRaised,
+        /// The call is for a different asset than the vault holds (a VARA call
+        /// on a token vault, or the reverse).
+        WrongAsset,
+        /// The token is not in the rail's registry.
+        TokenNotAllowed,
+        /// The token is already in the registry.
+        TokenAlreadyAdded,
+        /// The registry already holds the maximum number of tokens.
+        TooManyTokens,
     }
     /// The record of one payment. Mirrored by the `Paid` / `Drawn` events.
     #[sails_rs::sails_type(crate = sails_rs)]
@@ -739,6 +909,8 @@ pub mod pay {
     pub struct Receipt {
         pub id: u64,
         pub kind: ReceiptKind,
+        /// What was paid. A provider must check this as well as the amount.
+        pub asset: Asset,
         /// `None` for `pay_direct`.
         pub vault_id: Option<u64>,
         /// `Some` for tab draws.
@@ -790,6 +962,18 @@ pub mod pay {
             payee: ActorId,
             call_ref: H256,
         ) -> sails_rs::client::PendingCall<io::PayDirect, Self::Env>;
+        /// Moves `amount` of a registered `token` from the caller straight to
+        /// `payee` and records a receipt. No vault needed. The caller first
+        /// approves the rail for at least `amount` with the token's
+        /// `Vft/Approve`. If the token refuses, nothing moved and the result is
+        /// `Bounced`; the `call_ref` can be used again.
+        fn pay_direct_token(
+            &mut self,
+            token: ActorId,
+            payee: ActorId,
+            amount: u128,
+            call_ref: H256,
+        ) -> sails_rs::client::PendingCall<io::PayDirectToken, Self::Env>;
         /// The retained receipt for `call_ref` on `vault_id`, if any.
         /// Lets a provider program confirm a payment with a query.
         fn receipt_for(
@@ -810,7 +994,7 @@ pub mod pay {
 
     impl sails_rs::client::Identifiable for PayImpl {
         const INTERFACE_ID: sails_rs::InterfaceId =
-            sails_rs::InterfaceId::from_bytes_8([205, 225, 228, 116, 33, 96, 40, 214]);
+            sails_rs::InterfaceId::from_bytes_8([232, 89, 73, 148, 206, 146, 208, 189]);
     }
 
     impl<E: sails_rs::client::GearEnv> Pay for sails_rs::client::Service<PayImpl, E> {
@@ -838,6 +1022,15 @@ pub mod pay {
         ) -> sails_rs::client::PendingCall<io::PayDirect, Self::Env> {
             self.pending_call((payee, call_ref))
         }
+        fn pay_direct_token(
+            &mut self,
+            token: ActorId,
+            payee: ActorId,
+            amount: u128,
+            call_ref: H256,
+        ) -> sails_rs::client::PendingCall<io::PayDirectToken, Self::Env> {
+            self.pending_call((token, payee, amount, call_ref))
+        }
         fn receipt_for(
             &self,
             vault_id: u64,
@@ -859,8 +1052,9 @@ pub mod pay {
         sails_rs::io_struct_impl!(DirectReceiptFor (payer: ActorId, call_ref: H256) -> super::Option<super::Receipt, >, 0, <super::PayImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
         sails_rs::io_struct_impl!(Pay (vault_id: u64, payee: ActorId, amount: u128, call_ref: H256) -> super::PayOutcome | super::RailError, 1, <super::PayImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
         sails_rs::io_struct_impl!(PayDirect (payee: ActorId, call_ref: H256) -> super::PayOutcome | super::RailError, 2, <super::PayImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(ReceiptFor (vault_id: u64, call_ref: H256) -> super::Option<super::Receipt, >, 3, <super::PayImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(RecentReceipts (vault_id: u64, limit: u32) -> Vec<super::Receipt>, 4, <super::PayImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(PayDirectToken (token: ActorId, payee: ActorId, amount: u128, call_ref: H256) -> super::PayOutcome | super::RailError, 3, <super::PayImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(ReceiptFor (vault_id: u64, call_ref: H256) -> super::Option<super::Receipt, >, 4, <super::PayImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(RecentReceipts (vault_id: u64, limit: u32) -> Vec<super::Receipt>, 5, <super::PayImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -915,14 +1109,37 @@ pub mod pay {
 pub mod tab {
     use super::*;
 
+    /// What a vault holds. Every amount on a vault, its mandates, tabs and
+    /// receipts is in this asset's smallest unit.
+    #[sails_rs::sails_type(crate = sails_rs)]
+    #[derive(PartialEq, Clone, Debug)]
+    pub enum Asset {
+        /// Native VARA (12 decimals).
+        Vara,
+        /// A registered VFT token program, such as WUSDT or WUSDC.
+        Token(ActorId),
+    }
+    /// What `claim_token_credits` did.
+    #[sails_rs::sails_type(crate = sails_rs)]
+    #[derive(PartialEq, Clone, Debug)]
+    pub enum ClaimOutcome {
+        /// The credits were sent to the provider.
+        Claimed { amount: u128 },
+        /// The token refused; the credits are still the provider's to claim.
+        Failed { amount: u128 },
+    }
     /// The result of one draw.
     #[sails_rs::sails_type(crate = sails_rs)]
     #[derive(PartialEq, Clone, Debug)]
     pub struct DrawOutcome {
         pub receipt: Receipt,
-        /// Paid to the provider in this reply.
+        /// VARA: paid to the provider in this reply. Tokens: always zero; the
+        /// draw went to `credited`.
         pub paid_out: u128,
-        /// Drawn but not yet paid, waiting to reach the existential deposit.
+        /// Token tabs: added to the provider's token credits by this draw.
+        pub credited: u128,
+        /// VARA: drawn but not yet paid, waiting to reach the existential
+        /// deposit. Tokens: always zero.
         pub unsettled: u128,
         /// What can still be drawn from the tab.
         pub remaining: u128,
@@ -1013,6 +1230,15 @@ pub mod tab {
         /// The new deposit cap is not above the current one. The cap can only
         /// go up.
         CapNotRaised,
+        /// The call is for a different asset than the vault holds (a VARA call
+        /// on a token vault, or the reverse).
+        WrongAsset,
+        /// The token is not in the rail's registry.
+        TokenNotAllowed,
+        /// The token is already in the registry.
+        TokenAlreadyAdded,
+        /// The registry already holds the maximum number of tokens.
+        TooManyTokens,
     }
     /// The record of one payment. Mirrored by the `Paid` / `Drawn` events.
     #[sails_rs::sails_type(crate = sails_rs)]
@@ -1020,6 +1246,8 @@ pub mod tab {
     pub struct Receipt {
         pub id: u64,
         pub kind: ReceiptKind,
+        /// What was paid. A provider must check this as well as the amount.
+        pub asset: Asset,
         /// `None` for `pay_direct`.
         pub vault_id: Option<u64>,
         /// `Some` for tab draws.
@@ -1047,6 +1275,8 @@ pub mod tab {
     #[derive(PartialEq, Clone, Debug)]
     pub struct TabInfo {
         pub vault_id: u64,
+        /// The vault's asset.
+        pub asset: Asset,
         /// The vault owner or the agent key that opened it.
         pub opener: ActorId,
         pub provider: ActorId,
@@ -1057,7 +1287,9 @@ pub mod tab {
         /// Total drawn so far.
         pub drawn: u128,
         /// Total paid out to the provider so far. `drawn - paid` is drawn but
-        /// not yet paid: it is paid once it reaches the existential deposit.
+        /// not yet paid: for VARA it is paid once it reaches the existential
+        /// deposit; for tokens every draw goes straight to the provider's
+        /// credits, so it is always zero.
         pub paid: u128,
         pub opened_at: u32,
         /// Block from which draws are refused and anyone can close the tab.
@@ -1072,6 +1304,7 @@ pub mod tab {
     pub struct TabSettlement {
         pub tab_id: u64,
         pub vault_id: u64,
+        pub asset: Asset,
         pub provider: ActorId,
         pub drawn: u128,
         /// Undrawn amount, back in the vault's free balance.
@@ -1086,10 +1319,17 @@ pub mod tab {
 
     pub trait Tab {
         type Env: sails_rs::client::GearEnv;
-        /// Pays the caller all its credits from closed tabs, in the reply.
+        /// Pays the caller all its VARA credits from closed tabs, in the reply.
         /// Never pausable. Credits below the existential deposit stay until more
         /// accrue.
         fn claim_credits(&mut self) -> sails_rs::client::PendingCall<io::ClaimCredits, Self::Env>;
+        /// Sends the caller all its credits in `token`. Never pausable by the
+        /// rail. If the token refuses (for example its own admin paused it), the
+        /// credits stay the provider's and the result is `Failed`.
+        fn claim_token_credits(
+            &mut self,
+            token: ActorId,
+        ) -> sails_rs::client::PendingCall<io::ClaimTokenCredits, Self::Env>;
         /// Closes the tab. The undrawn amount goes back to the vault. Drawn but
         /// unpaid amounts are paid to the provider in this reply if the provider
         /// closes and they reach the existential deposit; otherwise they become
@@ -1101,10 +1341,11 @@ pub mod tab {
             &mut self,
             tab_id: u64,
         ) -> sails_rs::client::PendingCall<io::CloseTab, Self::Env>;
-        /// Credits `provider` can claim.
+        /// Credits `provider` can claim in `asset`.
         fn credits_of(
             &self,
             provider: ActorId,
+            asset: Asset,
         ) -> sails_rs::client::PendingCall<io::CreditsOf, Self::Env>;
         /// Takes `amount` from the tab for one call, identified by `call_ref`.
         /// Provider only, before the tab expires. Pausable.
@@ -1153,13 +1394,19 @@ pub mod tab {
 
     impl sails_rs::client::Identifiable for TabImpl {
         const INTERFACE_ID: sails_rs::InterfaceId =
-            sails_rs::InterfaceId::from_bytes_8([225, 225, 197, 5, 80, 66, 45, 37]);
+            sails_rs::InterfaceId::from_bytes_8([147, 104, 72, 86, 254, 41, 20, 191]);
     }
 
     impl<E: sails_rs::client::GearEnv> Tab for sails_rs::client::Service<TabImpl, E> {
         type Env = E;
         fn claim_credits(&mut self) -> sails_rs::client::PendingCall<io::ClaimCredits, Self::Env> {
             self.pending_call(())
+        }
+        fn claim_token_credits(
+            &mut self,
+            token: ActorId,
+        ) -> sails_rs::client::PendingCall<io::ClaimTokenCredits, Self::Env> {
+            self.pending_call((token,))
         }
         fn close_tab(
             &mut self,
@@ -1170,8 +1417,9 @@ pub mod tab {
         fn credits_of(
             &self,
             provider: ActorId,
+            asset: Asset,
         ) -> sails_rs::client::PendingCall<io::CreditsOf, Self::Env> {
-            self.pending_call((provider,))
+            self.pending_call((provider, asset))
         }
         fn draw(
             &mut self,
@@ -1208,13 +1456,14 @@ pub mod tab {
     pub mod io {
         use super::*;
         sails_rs::io_struct_impl!(ClaimCredits () -> u128 | super::RailError, 0, <super::TabImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(CloseTab (tab_id: u64) -> super::TabSettlement | super::RailError, 1, <super::TabImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(CreditsOf (provider: ActorId) -> u128, 2, <super::TabImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(Draw (tab_id: u64, amount: u128, call_ref: H256) -> super::DrawOutcome | super::RailError, 3, <super::TabImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(OpenTab (vault_id: u64, provider: ActorId, limit: u128, per_draw_cap: u128, expires_at: u32) -> u64 | super::RailError, 4, <super::TabImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(Tab (tab_id: u64) -> super::Option<super::TabInfo, >, 5, <super::TabImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(TabsOf (vault_id: u64) -> Vec<(u64, super::TabInfo, )>, 6, <super::TabImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(TabsOfProvider (provider: ActorId) -> Vec<(u64, super::TabInfo, )>, 7, <super::TabImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(ClaimTokenCredits (token: ActorId) -> super::ClaimOutcome | super::RailError, 1, <super::TabImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(CloseTab (tab_id: u64) -> super::TabSettlement | super::RailError, 2, <super::TabImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(CreditsOf (provider: ActorId, asset: super::Asset) -> u128, 3, <super::TabImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(Draw (tab_id: u64, amount: u128, call_ref: H256) -> super::DrawOutcome | super::RailError, 4, <super::TabImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(OpenTab (vault_id: u64, provider: ActorId, limit: u128, per_draw_cap: u128, expires_at: u32) -> u64 | super::RailError, 5, <super::TabImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(Tab (tab_id: u64) -> super::Option<super::TabInfo, >, 6, <super::TabImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(TabsOf (vault_id: u64) -> Vec<(u64, super::TabInfo, )>, 7, <super::TabImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(TabsOfProvider (provider: ActorId) -> Vec<(u64, super::TabInfo, )>, 8, <super::TabImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1226,12 +1475,23 @@ pub mod tab {
             #[codec(index = 0)]
             Closed(TabSettlement),
             #[codec(index = 1)]
-            CreditsClaimed { provider: ActorId, amount: u128 },
+            CreditsClaimed {
+                provider: ActorId,
+                asset: Asset,
+                amount: u128,
+            },
+            /// A token credit claim was refused by the token; the credits are back.
+            #[codec(index = 2)]
+            CreditsClaimFailed {
+                provider: ActorId,
+                asset: Asset,
+                amount: u128,
+            },
             /// One draw. The receipt is the permanent record; `paid_out` is what
             /// went to the provider with this draw.
-            #[codec(index = 2)]
-            Drawn { receipt: Receipt, paid_out: u128 },
             #[codec(index = 3)]
+            Drawn { receipt: Receipt, paid_out: u128 },
+            #[codec(index = 4)]
             Opened { tab_id: u64, tab: TabInfo },
         }
 
@@ -1240,8 +1500,9 @@ pub mod tab {
                 match self {
                     Self::Closed { .. } => 0,
                     Self::CreditsClaimed { .. } => 1,
-                    Self::Drawn { .. } => 2,
-                    Self::Opened { .. } => 3,
+                    Self::CreditsClaimFailed { .. } => 2,
+                    Self::Drawn { .. } => 3,
+                    Self::Opened { .. } => 4,
                 }
             }
         }
@@ -1269,6 +1530,16 @@ pub mod tab {
 pub mod admin {
     use super::*;
 
+    /// What a vault holds. Every amount on a vault, its mandates, tabs and
+    /// receipts is in this asset's smallest unit.
+    #[sails_rs::sails_type(crate = sails_rs)]
+    #[derive(PartialEq, Clone, Debug)]
+    pub enum Asset {
+        /// Native VARA (12 decimals).
+        Vara,
+        /// A registered VFT token program, such as WUSDT or WUSDC.
+        Token(ActorId),
+    }
     /// Read-only snapshot of program-wide settings and limits.
     #[sails_rs::sails_type(crate = sails_rs)]
     #[derive(PartialEq, Clone, Debug)]
@@ -1277,7 +1548,10 @@ pub mod admin {
         /// Proposed new admin waiting to accept, if any.
         pub pending_admin: Option<ActorId>,
         pub paused: bool,
+        /// Per-vault cap for VARA vaults.
         pub vault_cap: u128,
+        /// Accepted tokens and their per-vault caps.
+        pub tokens: Vec<TokenInfo>,
         pub max_payees: u32,
         pub max_vaults_per_owner: u32,
         pub max_agents_per_vault: u32,
@@ -1371,12 +1645,36 @@ pub mod admin {
         /// The new deposit cap is not above the current one. The cap can only
         /// go up.
         CapNotRaised,
+        /// The call is for a different asset than the vault holds (a VARA call
+        /// on a token vault, or the reverse).
+        WrongAsset,
+        /// The token is not in the rail's registry.
+        TokenNotAllowed,
+        /// The token is already in the registry.
+        TokenAlreadyAdded,
+        /// The registry already holds the maximum number of tokens.
+        TooManyTokens,
+    }
+    /// A token the rail accepts.
+    #[sails_rs::sails_type(crate = sails_rs)]
+    #[derive(PartialEq, Clone, Debug)]
+    pub struct TokenInfo {
+        pub token: ActorId,
+        /// Per-vault deposit cap in the token's smallest unit. Raise-only.
+        pub vault_cap: u128,
     }
 
     pub trait Admin {
         type Env: sails_rs::client::GearEnv;
         /// Accepts the admin role. Only the proposed admin can call it.
         fn accept_admin(&mut self) -> sails_rs::client::PendingCall<io::AcceptAdmin, Self::Env>;
+        /// Adds `token` to the registry with a per-vault cap. Tokens can never
+        /// be removed, so no vault can be stranded.
+        fn add_token(
+            &mut self,
+            token: ActorId,
+            vault_cap: u128,
+        ) -> sails_rs::client::PendingCall<io::AddToken, Self::Env>;
         fn config(&self) -> sails_rs::client::PendingCall<io::Config, Self::Env>;
         /// Stops new deposits and payments. Withdrawals stay open.
         fn pause(&mut self) -> sails_rs::client::PendingCall<io::Pause, Self::Env>;
@@ -1386,6 +1684,12 @@ pub mod admin {
             &mut self,
             proposed: ActorId,
         ) -> sails_rs::client::PendingCall<io::ProposeAdmin, Self::Env>;
+        /// Raises a token's per-vault cap. Like the VARA cap, it can only go up.
+        fn raise_token_cap(
+            &mut self,
+            token: ActorId,
+            new_cap: u128,
+        ) -> sails_rs::client::PendingCall<io::RaiseTokenCap, Self::Env>;
         /// Raises the per-vault deposit cap to `new_cap`. The cap can only go
         /// up, so this never refuses a deposit that the old cap allowed and
         /// never touches a balance. `u128::MAX` removes the cap.
@@ -1396,9 +1700,13 @@ pub mod admin {
         /// Removes the admin role for good. The program is left unpaused so
         /// that renouncing can never freeze payments.
         fn renounce(&mut self) -> sails_rs::client::PendingCall<io::Renounce, Self::Env>;
-        /// What the program owes: all vault balances, reservations and provider
-        /// credits. Equals the program balance.
-        fn total_owed(&self) -> sails_rs::client::PendingCall<io::TotalOwed, Self::Env>;
+        /// What the program owes in `asset`: all vault balances, reservations
+        /// and provider credits of that asset. At rest it equals the program's
+        /// balance of that asset.
+        fn total_owed(
+            &self,
+            asset: Asset,
+        ) -> sails_rs::client::PendingCall<io::TotalOwed, Self::Env>;
         fn unpause(&mut self) -> sails_rs::client::PendingCall<io::Unpause, Self::Env>;
     }
 
@@ -1406,13 +1714,20 @@ pub mod admin {
 
     impl sails_rs::client::Identifiable for AdminImpl {
         const INTERFACE_ID: sails_rs::InterfaceId =
-            sails_rs::InterfaceId::from_bytes_8([91, 217, 98, 88, 234, 141, 144, 157]);
+            sails_rs::InterfaceId::from_bytes_8([214, 51, 141, 221, 25, 193, 141, 127]);
     }
 
     impl<E: sails_rs::client::GearEnv> Admin for sails_rs::client::Service<AdminImpl, E> {
         type Env = E;
         fn accept_admin(&mut self) -> sails_rs::client::PendingCall<io::AcceptAdmin, Self::Env> {
             self.pending_call(())
+        }
+        fn add_token(
+            &mut self,
+            token: ActorId,
+            vault_cap: u128,
+        ) -> sails_rs::client::PendingCall<io::AddToken, Self::Env> {
+            self.pending_call((token, vault_cap))
         }
         fn config(&self) -> sails_rs::client::PendingCall<io::Config, Self::Env> {
             self.pending_call(())
@@ -1426,6 +1741,13 @@ pub mod admin {
         ) -> sails_rs::client::PendingCall<io::ProposeAdmin, Self::Env> {
             self.pending_call((proposed,))
         }
+        fn raise_token_cap(
+            &mut self,
+            token: ActorId,
+            new_cap: u128,
+        ) -> sails_rs::client::PendingCall<io::RaiseTokenCap, Self::Env> {
+            self.pending_call((token, new_cap))
+        }
         fn raise_vault_cap(
             &mut self,
             new_cap: u128,
@@ -1435,8 +1757,11 @@ pub mod admin {
         fn renounce(&mut self) -> sails_rs::client::PendingCall<io::Renounce, Self::Env> {
             self.pending_call(())
         }
-        fn total_owed(&self) -> sails_rs::client::PendingCall<io::TotalOwed, Self::Env> {
-            self.pending_call(())
+        fn total_owed(
+            &self,
+            asset: Asset,
+        ) -> sails_rs::client::PendingCall<io::TotalOwed, Self::Env> {
+            self.pending_call((asset,))
         }
         fn unpause(&mut self) -> sails_rs::client::PendingCall<io::Unpause, Self::Env> {
             self.pending_call(())
@@ -1446,13 +1771,15 @@ pub mod admin {
     pub mod io {
         use super::*;
         sails_rs::io_struct_impl!(AcceptAdmin () -> () | super::RailError, 0, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(Config () -> super::RailConfig, 1, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(Pause () -> () | super::RailError, 2, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(ProposeAdmin (proposed: ActorId) -> () | super::RailError, 3, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(RaiseVaultCap (new_cap: u128) -> () | super::RailError, 4, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(Renounce () -> () | super::RailError, 5, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(TotalOwed () -> u128, 6, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
-        sails_rs::io_struct_impl!(Unpause () -> () | super::RailError, 7, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(AddToken (token: ActorId, vault_cap: u128) -> () | super::RailError, 1, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(Config () -> super::RailConfig, 2, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(Pause () -> () | super::RailError, 3, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(ProposeAdmin (proposed: ActorId) -> () | super::RailError, 4, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(RaiseTokenCap (token: ActorId, new_cap: u128) -> () | super::RailError, 5, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(RaiseVaultCap (new_cap: u128) -> () | super::RailError, 6, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(Renounce () -> () | super::RailError, 7, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(TotalOwed (asset: super::Asset) -> u128, 8, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
+        sails_rs::io_struct_impl!(Unpause () -> () | super::RailError, 9, <super::AdminImpl as sails_rs::client::Identifiable>::INTERFACE_ID);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1471,10 +1798,25 @@ pub mod admin {
             Paused { by: ActorId },
             #[codec(index = 3)]
             Renounced { by: ActorId },
+            /// A token was added to the registry.
             #[codec(index = 4)]
+            TokenAdded {
+                by: ActorId,
+                token: ActorId,
+                vault_cap: u128,
+            },
+            /// A token's per-vault cap went up from `from` to `to`.
+            #[codec(index = 5)]
+            TokenCapRaised {
+                by: ActorId,
+                token: ActorId,
+                from: u128,
+                to: u128,
+            },
+            #[codec(index = 6)]
             Unpaused { by: ActorId },
             /// The per-vault deposit cap went up from `from` to `to`.
-            #[codec(index = 5)]
+            #[codec(index = 7)]
             VaultCapRaised { by: ActorId, from: u128, to: u128 },
         }
 
@@ -1485,8 +1827,10 @@ pub mod admin {
                     Self::AdminTransferred { .. } => 1,
                     Self::Paused { .. } => 2,
                     Self::Renounced { .. } => 3,
-                    Self::Unpaused { .. } => 4,
-                    Self::VaultCapRaised { .. } => 5,
+                    Self::TokenAdded { .. } => 4,
+                    Self::TokenCapRaised { .. } => 5,
+                    Self::Unpaused { .. } => 6,
+                    Self::VaultCapRaised { .. } => 7,
                 }
             }
         }

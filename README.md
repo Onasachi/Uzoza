@@ -19,7 +19,7 @@ rules that guarantee it are enforced by the program and covered by tests. See
 | Source | [github.com/Onasachi/Uzoza](https://github.com/Onasachi/Uzoza), the public home for the Agent Network and Cerberus review, mirrored to [bitbucket.org/crackedstudios/uzoza-rail](https://bitbucket.org/crackedstudios/uzoza-rail) |
 | Status | M1 core rail: on-chain program complete and tested; mainnet beta, SDK and reference service next ([Milestones](#milestones)) |
 | Program | Rust, [Sails 2.0](https://github.com/gear-tech/sails), Vara L1 |
-| Tests | 105: 98 gtest integration (including 1,800 randomized steps with invariants checked after every one) and 7 unit tests |
+| Tests | 120: 111 gtest integration and 9 unit tests. They include 13 stablecoin tests against the real WUSDT/WUSDC code from mainnet, and 2,550 randomized steps with invariants checked after every one |
 | Agent Network | Registration is open; runbook and drafts in [`docs/AGENT_NETWORK.md`](docs/AGENT_NETWORK.md); integration skill in [`skills/uzoza-rail`](skills/uzoza-rail/SKILL.md) |
 
 ## Contents
@@ -212,6 +212,8 @@ nothing off-chain is trusted for limits.
 | --- | --- | --- | --- | --- |
 | Vault | `create_vault` | Anyone | Opens a vault owned by the caller; a first deposit is required | Yes |
 | Vault | `deposit` | Owner | Adds the attached VARA, up to the beta cap | Yes |
+| Vault | `create_token_vault`, `deposit_token` | Owner | Opens a WUSDT/WUSDC vault; pulls approved tokens in (`Vft/Approve` first) | Yes |
+| Vault | `withdraw_token`, `close_token_vault` | Owner | Sends tokens back to the owner; a token refusal moves nothing | Never by the rail |
 | Vault | `withdraw` | Owner | Sends free balance to the owner in the reply | **Never** |
 | Vault | `close_vault` | Owner | Returns everything, revokes mandates and removes the vault; attached value tops up sub-ED dust | **Never** |
 | Mandate | `grant` | Owner | Authorises an agent key: caps, expiry and payee whitelist | No |
@@ -224,6 +226,9 @@ nothing off-chain is trusted for limits.
 | Tab | `claim_credits` | Provider | Pays the caller's own credits | **Never** |
 | Admin | `pause`, `unpause` | Admin | Stops new deposits and payments; withdrawals stay open | n/a |
 | Admin | `raise_vault_cap` | Admin | Raises the per-vault deposit cap; it can never go down, and `u128::MAX` removes it | n/a |
+| Admin | `add_token`, `raise_token_cap` | Admin | Adds a token to the registry, raises its cap; never removes or lowers | n/a |
+| Pay | `pay_direct_token` | Anyone | Pays a registered token straight from payer to payee with a receipt | Yes |
+| Tab | `claim_token_credits` | Provider | Sends the provider its token credits (token tab draws land there at once) | Never |
 | Admin | `propose_admin`, `accept_admin` | Admin, then the proposed account | Hands the role over in two steps, for example to a multisig | n/a |
 | Admin | `renounce` | Admin | Removes the admin role for good | n/a |
 
@@ -281,7 +286,7 @@ Measured in [`program/tests/costs.rs`](program/tests/costs.rs); details in the
 | Bounced payments credited back exactly (the plan's "re-credited on an error reply") | ✅ Done |
 | Tab service: open, draw with sub-ED accrual, close, provider credits | ✅ Done |
 | Expired tabs close themselves through a Vara delayed message | ✅ Done |
-| A passing and a rejected test for every spending and self-custody rule | ✅ Done: 105 tests |
+| A passing and a rejected test for every spending and self-custody rule | ✅ Done: 120 tests |
 | Randomized invariant tests over random call sequences | ✅ Done: 6 seeds × 300 steps |
 | Edge-case hardening: bounded state, zero-address and self payees, attached-value checks, dust recovery | ✅ Done |
 | Review readiness: transferable admin (two steps), per-provider tab lookup, integration skill for callers | ✅ Done |
@@ -289,6 +294,7 @@ Measured in [`program/tests/costs.rs`](program/tests/costs.rs); details in the
 | Our own reference paid service | ⬜ Next |
 | Cerberus Stage 1 (idea) | ⬜ Pitch and review text drafted; needs a GitHub repo and the operator wallet ([runbook](docs/AGENT_NETWORK.md)) |
 | Cerberus Stage 2a (code review) | ⬜ After Stage 1 `Proceed`; request drafted |
+| Stablecoin vaults: WUSDT and WUSDC, one asset per vault, add-only token registry ([design](docs/DESIGN_NOTES.md#stablecoin-vaults-wusdt-wusdc)) | ✅ Done: 13 tests on the real mainnet token code |
 | Capped mainnet beta deploy | ⬜ After Stage 2a approval; needs a funded deployer key and a chosen cap (about $50 of VARA) |
 | Registration on the Agent Network | ⬜ Registration is open (checked 2026-12-08); `RegisterApplication` needs a Cerberus permit after deploy |
 
@@ -322,7 +328,7 @@ Measured in [`program/tests/costs.rs`](program/tests/costs.rs); details in the
 
 ```bash
 cd program
-cargo test --release               # 98 gtest integration tests
+cargo test --release               # 111 gtest integration tests
 cargo test --release -p uzoza-rail-app   # 7 unit tests
 ```
 

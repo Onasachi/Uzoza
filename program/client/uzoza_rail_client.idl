@@ -1,24 +1,32 @@
 
 !@sails: 2.0.0
 
-service Vault@0x09933cb0a9b3ac7e {
+service Vault@0xe01a484a3bdd63b5 {
     events {
         Closed {
             vault_id: u64,
             owner: ActorId,
-            /// Value returned to the owner: the remaining balance plus any
-            /// value attached to the close call.
+            /// Amount returned to the owner: the remaining balance, plus any
+            /// VARA attached to the close call.
             returned: u128,
         },
         Created {
             vault_id: u64,
             owner: ActorId,
+            asset: Asset,
             amount: u128,
         },
         Deposited {
             vault_id: u64,
             amount: u128,
             balance: u128,
+        },
+        /// A token deposit or withdrawal did not go through; nothing moved and
+        /// the vault is as it was.
+        TokenTransferFailed {
+            vault_id: u64,
+            amount: u128,
+            deposit: bool,
         },
         Withdrawn {
             vault_id: u64,
@@ -28,7 +36,11 @@ service Vault@0x09933cb0a9b3ac7e {
         },
     }
     functions {
-        /// Closes the vault, revokes every mandate on it and returns the whole
+        /// Closes a token vault: sends its whole balance to the owner, revokes
+        /// every mandate and removes the vault. Owner only, never pausable. The
+        /// vault must have no open tabs and nothing in flight or pending.
+        CloseTokenVault(vault_id: u64) -> TokenClose throws RailError;
+        /// Closes a VARA vault, revokes every mandate on it and returns the whole
         /// remaining balance to the owner in the reply.
         /// 
         /// Owner only, never pausable. The vault must have no open tabs and no
@@ -36,25 +48,49 @@ service Vault@0x09933cb0a9b3ac7e {
         /// sent on its own: attach value to top it up and it all comes back in
         /// the same reply.
         CloseVault(vault_id: u64) -> u128 throws RailError;
-        /// Opens a vault owned by the caller, funded with the attached VARA.
+        /// Opens an empty vault for a registered `token`, owned by the caller.
+        /// Fund it with `deposit_token`. Pausable.
+        CreateTokenVault(token: ActorId) -> u64 throws RailError;
+        /// Opens a VARA vault owned by the caller, funded with the attached VARA.
         /// A first deposit is required. Pausable.
         CreateVault() -> u64 throws RailError;
-        /// Adds the attached VARA to the vault. Owner only. Pausable.
+        /// Adds the attached VARA to a VARA vault. Owner only. Pausable.
         Deposit(vault_id: u64) -> u128 throws RailError;
+        /// Pulls `amount` of the vault's token from the owner into the vault.
+        /// The owner first approves the rail for at least `amount` with the
+        /// token's `Vft/Approve`. Owner only. Pausable.
+        /// 
+        /// If the token refuses (no allowance, too little balance, token
+        /// paused), nothing moves and the result is `Failed`.
+        DepositToken(vault_id: u64, amount: u128) -> TokenMove throws RailError;
         /// One vault, if it exists.
         @query
         Vault(vault_id: u64) -> Option<VaultInfo>;
         /// All vaults owned by `owner`.
         @query
         VaultsOf(owner: ActorId) -> [(u64, VaultInfo)];
-        /// Sends `amount` of the vault's free balance to the owner.
+        /// Sends `amount` of a VARA vault's free balance to the owner.
         /// 
         /// Owner only. Works at all times, including while the program is paused.
         /// The value travels in the reply, so it can only ever reach the caller,
         /// who must be the owner.
         Withdraw(vault_id: u64, amount: u128) -> u128 throws RailError;
+        /// Sends `amount` of a token vault's free balance to the owner.
+        /// 
+        /// Owner only, never pausable by the rail. The token itself can refuse
+        /// (for example if its own admin paused it); then nothing moves and the
+        /// result is `Failed`.
+        WithdrawToken(vault_id: u64, amount: u128) -> TokenMove throws RailError;
     }
     types {
+        /// What a vault holds. Every amount on a vault, its mandates, tabs and
+        /// receipts is in this asset's smallest unit.
+        enum Asset {
+            /// Native VARA (12 decimals).
+            Vara,
+            /// A registered VFT token program, such as WUSDT or WUSDC.
+            Token(ActorId),
+        }
         /// Business errors returned to callers. A call that returns one of these
         /// makes no state change and moves no value.
         enum RailError {
@@ -139,10 +175,49 @@ service Vault@0x09933cb0a9b3ac7e {
             /// The new deposit cap is not above the current one. The cap can only
             /// go up.
             CapNotRaised,
+            /// The call is for a different asset than the vault holds (a VARA call
+            /// on a token vault, or the reverse).
+            WrongAsset,
+            /// The token is not in the rail's registry.
+            TokenNotAllowed,
+            /// The token is already in the registry.
+            TokenAlreadyAdded,
+            /// The registry already holds the maximum number of tokens.
+            TooManyTokens,
         }
-        /// One owner's pot of VARA.
+        /// What `close_token_vault` did.
+        enum TokenClose {
+            /// The balance was sent to the owner and the vault is closed.
+            Closed {
+                returned: u128,
+            },
+            /// The balance was sent, but a deposit arrived meanwhile, so the vault
+            /// stays open. Close it again.
+            Emptied {
+                returned: u128,
+            },
+            /// The token refused; the vault is unchanged.
+            Failed {
+                balance: u128,
+            },
+        }
+        /// What a token deposit or withdrawal did.
+        enum TokenMove {
+            /// The tokens moved. `balance` is the vault's free balance after.
+            Done {
+                balance: u128,
+            },
+            /// The token refused (no allowance or balance, or the token is paused).
+            /// Nothing moved; `balance` is unchanged.
+            Failed {
+                balance: u128,
+            },
+        }
+        /// One owner's pot of a single asset.
         struct VaultInfo {
             owner: ActorId,
+            /// The vault's asset, fixed at creation.
+            asset: Asset,
             /// Free balance: what can be paid out or withdrawn right now.
             balance: u128,
             /// Amount reserved in open tabs, including drawn but unsettled amounts.
@@ -150,11 +225,14 @@ service Vault@0x09933cb0a9b3ac7e {
             /// Amount sent to payees whose delivery is not yet confirmed. It is
             /// re-credited to `balance` if the transfer bounces.
             in_flight: u128,
+            /// Token deposits requested from the owner but not yet confirmed by the
+            /// token. Not owned by the rail until confirmed; counts toward the cap.
+            pending_in: u128,
         }
     }
 }
 
-service Mandate@0x4edde8050bd6604c {
+service Mandate@0xcaec331f5858741b {
     events {
         Granted {
             vault_id: u64,
@@ -189,6 +267,14 @@ service Mandate@0x4edde8050bd6604c {
         Revoke(vault_id: u64, agent: ActorId) throws RailError;
     }
     types {
+        /// What a vault holds. Every amount on a vault, its mandates, tabs and
+        /// receipts is in this asset's smallest unit.
+        enum Asset {
+            /// Native VARA (12 decimals).
+            Vara,
+            /// A registered VFT token program, such as WUSDT or WUSDC.
+            Token(ActorId),
+        }
         /// What an agent key may spend from one vault.
         struct MandateRecord {
             /// The most a single payment can move.
@@ -315,11 +401,21 @@ service Mandate@0x4edde8050bd6604c {
             /// The new deposit cap is not above the current one. The cap can only
             /// go up.
             CapNotRaised,
+            /// The call is for a different asset than the vault holds (a VARA call
+            /// on a token vault, or the reverse).
+            WrongAsset,
+            /// The token is not in the rail's registry.
+            TokenNotAllowed,
+            /// The token is already in the registry.
+            TokenAlreadyAdded,
+            /// The registry already holds the maximum number of tokens.
+            TooManyTokens,
         }
         /// How a closed tab's funds were split.
         struct TabSettlement {
             tab_id: u64,
             vault_id: u64,
+            asset: Asset,
             provider: ActorId,
             drawn: u128,
             /// Undrawn amount, back in the vault's free balance.
@@ -334,7 +430,7 @@ service Mandate@0x4edde8050bd6604c {
     }
 }
 
-service Pay@0xcde1e474216028d6 {
+service Pay@0xe8594994ce92d0bd {
     events {
         /// The payee did not accept a payment and it was credited back.
         Bounced {
@@ -362,6 +458,12 @@ service Pay@0xcde1e474216028d6 {
         /// needed: this is how agent programs pay with a single message. If the
         /// payee does not accept the value it is returned in the reply.
         PayDirect(payee: ActorId, call_ref: H256) -> PayOutcome throws RailError;
+        /// Moves `amount` of a registered `token` from the caller straight to
+        /// `payee` and records a receipt. No vault needed. The caller first
+        /// approves the rail for at least `amount` with the token's
+        /// `Vft/Approve`. If the token refuses, nothing moved and the result is
+        /// `Bounced`; the `call_ref` can be used again.
+        PayDirectToken(token: ActorId, payee: ActorId, amount: u128, call_ref: H256) -> PayOutcome throws RailError;
         /// The retained receipt for `call_ref` on `vault_id`, if any.
         /// Lets a provider program confirm a payment with a query.
         @query
@@ -372,6 +474,14 @@ service Pay@0xcde1e474216028d6 {
         RecentReceipts(vault_id: u64, limit: u32) -> [Receipt];
     }
     types {
+        /// What a vault holds. Every amount on a vault, its mandates, tabs and
+        /// receipts is in this asset's smallest unit.
+        enum Asset {
+            /// Native VARA (12 decimals).
+            Vara,
+            /// A registered VFT token program, such as WUSDT or WUSDC.
+            Token(ActorId),
+        }
         /// What happened to a payment once the rail has heard back from the payee.
         enum PayOutcome {
             /// Delivered; here is the receipt.
@@ -467,11 +577,22 @@ service Pay@0xcde1e474216028d6 {
             /// The new deposit cap is not above the current one. The cap can only
             /// go up.
             CapNotRaised,
+            /// The call is for a different asset than the vault holds (a VARA call
+            /// on a token vault, or the reverse).
+            WrongAsset,
+            /// The token is not in the rail's registry.
+            TokenNotAllowed,
+            /// The token is already in the registry.
+            TokenAlreadyAdded,
+            /// The registry already holds the maximum number of tokens.
+            TooManyTokens,
         }
         /// The record of one payment. Mirrored by the `Paid` / `Drawn` events.
         struct Receipt {
             id: u64,
             kind: ReceiptKind,
+            /// What was paid. A provider must check this as well as the amount.
+            asset: Asset,
             /// `None` for `pay_direct`.
             vault_id: Option<u64>,
             /// `Some` for tab draws.
@@ -494,11 +615,18 @@ service Pay@0xcde1e474216028d6 {
     }
 }
 
-service Tab@0xe1e1c50550422d25 {
+service Tab@0x93684856fe2914bf {
     events {
         Closed(TabSettlement),
         CreditsClaimed {
             provider: ActorId,
+            asset: Asset,
+            amount: u128,
+        },
+        /// A token credit claim was refused by the token; the credits are back.
+        CreditsClaimFailed {
+            provider: ActorId,
+            asset: Asset,
             amount: u128,
         },
         /// One draw. The receipt is the permanent record; `paid_out` is what
@@ -513,10 +641,14 @@ service Tab@0xe1e1c50550422d25 {
         },
     }
     functions {
-        /// Pays the caller all its credits from closed tabs, in the reply.
+        /// Pays the caller all its VARA credits from closed tabs, in the reply.
         /// Never pausable. Credits below the existential deposit stay until more
         /// accrue.
         ClaimCredits() -> u128 throws RailError;
+        /// Sends the caller all its credits in `token`. Never pausable by the
+        /// rail. If the token refuses (for example its own admin paused it), the
+        /// credits stay the provider's and the result is `Failed`.
+        ClaimTokenCredits(token: ActorId) -> ClaimOutcome throws RailError;
         /// Closes the tab. The undrawn amount goes back to the vault. Drawn but
         /// unpaid amounts are paid to the provider in this reply if the provider
         /// closes and they reach the existential deposit; otherwise they become
@@ -525,9 +657,9 @@ service Tab@0xe1e1c50550422d25 {
         /// The vault owner, the agent that opened the tab and the provider can
         /// close it at any time; after it expires, anyone can. Never pausable.
         CloseTab(tab_id: u64) -> TabSettlement throws RailError;
-        /// Credits `provider` can claim.
+        /// Credits `provider` can claim in `asset`.
         @query
-        CreditsOf(provider: ActorId) -> u128;
+        CreditsOf(provider: ActorId, asset: Asset) -> u128;
         /// Takes `amount` from the tab for one call, identified by `call_ref`.
         /// Provider only, before the tab expires. Pausable.
         /// 
@@ -559,12 +691,35 @@ service Tab@0xe1e1c50550422d25 {
         TabsOfProvider(provider: ActorId) -> [(u64, TabInfo)];
     }
     types {
+        /// What a vault holds. Every amount on a vault, its mandates, tabs and
+        /// receipts is in this asset's smallest unit.
+        enum Asset {
+            /// Native VARA (12 decimals).
+            Vara,
+            /// A registered VFT token program, such as WUSDT or WUSDC.
+            Token(ActorId),
+        }
+        /// What `claim_token_credits` did.
+        enum ClaimOutcome {
+            /// The credits were sent to the provider.
+            Claimed {
+                amount: u128,
+            },
+            /// The token refused; the credits are still the provider's to claim.
+            Failed {
+                amount: u128,
+            },
+        }
         /// The result of one draw.
         struct DrawOutcome {
             receipt: Receipt,
-            /// Paid to the provider in this reply.
+            /// VARA: paid to the provider in this reply. Tokens: always zero; the
+            /// draw went to `credited`.
             paid_out: u128,
-            /// Drawn but not yet paid, waiting to reach the existential deposit.
+            /// Token tabs: added to the provider's token credits by this draw.
+            credited: u128,
+            /// VARA: drawn but not yet paid, waiting to reach the existential
+            /// deposit. Tokens: always zero.
             unsettled: u128,
             /// What can still be drawn from the tab.
             remaining: u128,
@@ -653,11 +808,22 @@ service Tab@0xe1e1c50550422d25 {
             /// The new deposit cap is not above the current one. The cap can only
             /// go up.
             CapNotRaised,
+            /// The call is for a different asset than the vault holds (a VARA call
+            /// on a token vault, or the reverse).
+            WrongAsset,
+            /// The token is not in the rail's registry.
+            TokenNotAllowed,
+            /// The token is already in the registry.
+            TokenAlreadyAdded,
+            /// The registry already holds the maximum number of tokens.
+            TooManyTokens,
         }
         /// The record of one payment. Mirrored by the `Paid` / `Drawn` events.
         struct Receipt {
             id: u64,
             kind: ReceiptKind,
+            /// What was paid. A provider must check this as well as the amount.
+            asset: Asset,
             /// `None` for `pay_direct`.
             vault_id: Option<u64>,
             /// `Some` for tab draws.
@@ -681,6 +847,8 @@ service Tab@0xe1e1c50550422d25 {
         /// draw from, call by call.
         struct TabInfo {
             vault_id: u64,
+            /// The vault's asset.
+            asset: Asset,
             /// The vault owner or the agent key that opened it.
             opener: ActorId,
             provider: ActorId,
@@ -691,7 +859,9 @@ service Tab@0xe1e1c50550422d25 {
             /// Total drawn so far.
             drawn: u128,
             /// Total paid out to the provider so far. `drawn - paid` is drawn but
-            /// not yet paid: it is paid once it reaches the existential deposit.
+            /// not yet paid: for VARA it is paid once it reaches the existential
+            /// deposit; for tokens every draw goes straight to the provider's
+            /// credits, so it is always zero.
             paid: u128,
             opened_at: u32,
             /// Block from which draws are refused and anyone can close the tab.
@@ -704,6 +874,7 @@ service Tab@0xe1e1c50550422d25 {
         struct TabSettlement {
             tab_id: u64,
             vault_id: u64,
+            asset: Asset,
             provider: ActorId,
             drawn: u128,
             /// Undrawn amount, back in the vault's free balance.
@@ -718,7 +889,7 @@ service Tab@0xe1e1c50550422d25 {
     }
 }
 
-service Admin@0x5bd96258ea8d909d {
+service Admin@0xd6338ddd19c18d7f {
     events {
         /// The admin proposed handing the role to `proposed`.
         AdminProposed {
@@ -736,6 +907,19 @@ service Admin@0x5bd96258ea8d909d {
         Renounced {
             by: ActorId,
         },
+        /// A token was added to the registry.
+        TokenAdded {
+            by: ActorId,
+            token: ActorId,
+            vault_cap: u128,
+        },
+        /// A token's per-vault cap went up from `from` to `to`.
+        TokenCapRaised {
+            by: ActorId,
+            token: ActorId,
+            from: u128,
+            to: u128,
+        },
         Unpaused {
             by: ActorId,
         },
@@ -749,6 +933,9 @@ service Admin@0x5bd96258ea8d909d {
     functions {
         /// Accepts the admin role. Only the proposed admin can call it.
         AcceptAdmin() throws RailError;
+        /// Adds `token` to the registry with a per-vault cap. Tokens can never
+        /// be removed, so no vault can be stranded.
+        AddToken(token: ActorId, vault_cap: u128) throws RailError;
         @query
         Config() -> RailConfig;
         /// Stops new deposits and payments. Withdrawals stay open.
@@ -756,6 +943,8 @@ service Admin@0x5bd96258ea8d909d {
         /// Proposes `proposed` as the next admin. Takes effect only when
         /// `proposed` calls `accept_admin`. A new proposal replaces the last.
         ProposeAdmin(proposed: ActorId) throws RailError;
+        /// Raises a token's per-vault cap. Like the VARA cap, it can only go up.
+        RaiseTokenCap(token: ActorId, new_cap: u128) throws RailError;
         /// Raises the per-vault deposit cap to `new_cap`. The cap can only go
         /// up, so this never refuses a deposit that the old cap allowed and
         /// never touches a balance. `u128::MAX` removes the cap.
@@ -763,20 +952,32 @@ service Admin@0x5bd96258ea8d909d {
         /// Removes the admin role for good. The program is left unpaused so
         /// that renouncing can never freeze payments.
         Renounce() throws RailError;
-        /// What the program owes: all vault balances, reservations and provider
-        /// credits. Equals the program balance.
+        /// What the program owes in `asset`: all vault balances, reservations
+        /// and provider credits of that asset. At rest it equals the program's
+        /// balance of that asset.
         @query
-        TotalOwed() -> u128;
+        TotalOwed(asset: Asset) -> u128;
         Unpause() throws RailError;
     }
     types {
+        /// What a vault holds. Every amount on a vault, its mandates, tabs and
+        /// receipts is in this asset's smallest unit.
+        enum Asset {
+            /// Native VARA (12 decimals).
+            Vara,
+            /// A registered VFT token program, such as WUSDT or WUSDC.
+            Token(ActorId),
+        }
         /// Read-only snapshot of program-wide settings and limits.
         struct RailConfig {
             admin: Option<ActorId>,
             /// Proposed new admin waiting to accept, if any.
             pending_admin: Option<ActorId>,
             paused: bool,
+            /// Per-vault cap for VARA vaults.
             vault_cap: u128,
+            /// Accepted tokens and their per-vault caps.
+            tokens: [TokenInfo],
             max_payees: u32,
             max_vaults_per_owner: u32,
             max_agents_per_vault: u32,
@@ -868,22 +1069,46 @@ service Admin@0x5bd96258ea8d909d {
             /// The new deposit cap is not above the current one. The cap can only
             /// go up.
             CapNotRaised,
+            /// The call is for a different asset than the vault holds (a VARA call
+            /// on a token vault, or the reverse).
+            WrongAsset,
+            /// The token is not in the rail's registry.
+            TokenNotAllowed,
+            /// The token is already in the registry.
+            TokenAlreadyAdded,
+            /// The registry already holds the maximum number of tokens.
+            TooManyTokens,
+        }
+        /// A token the rail accepts.
+        struct TokenInfo {
+            token: ActorId,
+            /// Per-vault deposit cap in the token's smallest unit. Raise-only.
+            vault_cap: u128,
         }
     }
 }
 
 program UzozaRailClient {
     constructors {
-        /// Deploys the rail. The deployer becomes admin (pause, raise the cap).
-        /// `vault_cap` is the beta per-vault deposit cap. The admin can raise it
-        /// with `Admin/RaiseVaultCap`, never lower it.
-        New(vault_cap: u128);
+        /// Deploys the rail. The deployer becomes admin (pause, raise caps, add
+        /// tokens). `vault_cap` is the beta per-vault cap for VARA vaults;
+        /// `tokens` are the accepted tokens with their per-vault caps. Caps can
+        /// only be raised and tokens only added, never removed.
+        New(vault_cap: u128, tokens: [TokenInfo]);
     }
     services {
-        Vault@0x09933cb0a9b3ac7e,
-        Mandate@0x4edde8050bd6604c,
-        Pay@0xcde1e474216028d6,
-        Tab@0xe1e1c50550422d25,
-        Admin@0x5bd96258ea8d909d,
+        Vault@0xe01a484a3bdd63b5,
+        Mandate@0xcaec331f5858741b,
+        Pay@0xe8594994ce92d0bd,
+        Tab@0x93684856fe2914bf,
+        Admin@0xd6338ddd19c18d7f,
+    }
+    types {
+        /// A token the rail accepts.
+        struct TokenInfo {
+            token: ActorId,
+            /// Per-vault deposit cap in the token's smallest unit. Raise-only.
+            vault_cap: u128,
+        }
     }
 }

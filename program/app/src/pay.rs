@@ -1,5 +1,6 @@
 //! Pay service: an agent key pays a whitelisted payee from a vault, and
-//! anyone can forward attached VARA to a payee with `pay_direct`.
+//! anyone can forward attached VARA (`pay_direct`) or a registered token
+//! (`pay_direct_token`) to a payee.
 //!
 //! Every payment goes straight to the payee in the same call. The program
 //! never holds a pooled provider balance.
@@ -8,12 +9,13 @@
 //! delivery result. If the payee does not accept the value (a program
 //! cannot run on the zero gas the rail sends with), it comes back to the
 //! rail, and the rail credits it back: to the vault and the mandate budget
-//! for `pay`, to the payer in the reply for `pay_direct`. Nothing is ever
-//! stranded. After the wait no call returns an error, because an error at
+//! for `pay`, to the payer in the reply for `pay_direct`. Token payments
+//! work the same way: if the token refuses the transfer, nothing moved and
+//! the vault and budget are credited back. Nothing is ever stranded. After the wait no call returns an error, because an error at
 //! that point could not undo the first half of the call; the outcome says
 //! what happened instead.
 
-use crate::state::*;
+use crate::{state::*, token};
 use sails_rs::{cell::RefCell, prelude::*};
 
 /// Most receipts one `recent_receipts` query returns.
@@ -58,7 +60,8 @@ impl<'a> PayService<'a> {
 }
 
 /// Runs every check of `pay` in the order the plan fixes, then debits the
-/// vault and the mandate's budgets. Value is sent by the caller.
+/// vault and the mandate's budgets. Returns the vault's asset; the caller
+/// sends it.
 pub fn authorize_and_debit(
     s: &mut RailState,
     agent: ActorId,
@@ -67,14 +70,17 @@ pub fn authorize_and_debit(
     amount: u128,
     call_ref: H256,
     now: u32,
-) -> RailResult<()> {
+) -> RailResult<Asset> {
     // 1. Program is not paused.
     s.ensure_not_paused()?;
     if amount == 0 {
         return Err(RailError::ZeroAmount);
     }
-    ensure_transferable(amount)?;
-    s.vault(vault_id)?;
+    let asset = s.vault(vault_id)?.asset;
+    // Only VARA has an existential deposit; tokens can move any amount.
+    if asset == Asset::Vara {
+        ensure_transferable(amount)?;
+    }
     // 2. Caller holds a live mandate on this vault.
     let mandate = s
         .mandates
@@ -101,7 +107,7 @@ pub fn authorize_and_debit(
         return Err(RailError::DuplicateCallRef);
     }
     s.pending_refs.insert((vault_id, call_ref));
-    Ok(())
+    Ok(asset)
 }
 
 #[service(events = PayEvents)]
@@ -124,7 +130,7 @@ impl PayService<'_> {
         let now = Syscall::block_height();
         ensure_no_value()?;
         // 8. Debit state first, then send the value...
-        authorize_and_debit(
+        let asset = authorize_and_debit(
             &mut self.state.borrow_mut(),
             agent,
             vault_id,
@@ -133,7 +139,16 @@ impl PayService<'_> {
             call_ref,
             now,
         )?;
-        let returned = transfer(payee, amount).await;
+        let returned = match asset {
+            Asset::Vara => transfer(payee, amount).await,
+            // A refused token transfer moved nothing: all of it is "returned".
+            // A confirmed or unclear one counts as delivered, so the rail
+            // never owes more than it holds.
+            Asset::Token(t) => match token::transfer(t, payee, amount).await {
+                token::Moved::No => amount,
+                token::Moved::Yes | token::Moved::Unknown => 0,
+            },
+        };
 
         // ...then settle. No error may be returned from here on.
         let outcome = {
@@ -148,6 +163,7 @@ impl PayService<'_> {
             if returned == 0 {
                 PayOutcome::Paid(s.record_vault_receipt(
                     ReceiptKind::Pay,
+                    asset,
                     vault_id,
                     None,
                     agent,
@@ -210,7 +226,7 @@ impl PayService<'_> {
         let mut s = self.state.borrow_mut();
         s.pending_direct.remove(&(payer, call_ref));
         if returned == 0 {
-            let receipt = s.record_direct_receipt(payer, payee, amount, call_ref, now);
+            let receipt = s.record_direct_receipt(Asset::Vara, payer, payee, amount, call_ref, now);
             drop(s);
             self.emit_event(PayEvents::Paid(receipt.clone()))
                 .expect("emit");
@@ -233,6 +249,65 @@ impl PayService<'_> {
             } else {
                 Ok(reply)
             }
+        }
+    }
+
+    /// Moves `amount` of a registered `token` from the caller straight to
+    /// `payee` and records a receipt. No vault needed. The caller first
+    /// approves the rail for at least `amount` with the token's
+    /// `Vft/Approve`. If the token refuses, nothing moved and the result is
+    /// `Bounced`; the `call_ref` can be used again.
+    #[export(unwrap_result)]
+    pub async fn pay_direct_token(
+        &mut self,
+        token: ActorId,
+        payee: ActorId,
+        amount: u128,
+        call_ref: H256,
+    ) -> Result<PayOutcome, RailError> {
+        let payer = Syscall::message_source();
+        let now = Syscall::block_height();
+        ensure_no_value()?;
+        let asset = Asset::Token(token);
+        {
+            let mut s = self.state.borrow_mut();
+            s.ensure_not_paused()?;
+            if amount == 0 {
+                return Err(RailError::ZeroAmount);
+            }
+            s.cap_of(asset)?;
+            if !is_valid_counterparty(payee) || payee == payer {
+                return Err(RailError::InvalidPayee);
+            }
+            if s.direct_ref_used(payer, call_ref) {
+                return Err(RailError::DuplicateCallRef);
+            }
+            s.pending_direct.insert((payer, call_ref));
+        }
+        let moved = token::transfer_from(token, payer, payee, amount).await;
+
+        // No error may be returned from here on.
+        let mut s = self.state.borrow_mut();
+        s.pending_direct.remove(&(payer, call_ref));
+        // Only a refusal means nothing moved. An unclear answer counts as
+        // delivered, like `pay`, so the `call_ref` stays used and a retry
+        // can never pay twice.
+        if moved != token::Moved::No {
+            let receipt = s.record_direct_receipt(asset, payer, payee, amount, call_ref, now);
+            drop(s);
+            self.emit_event(PayEvents::Paid(receipt.clone())).expect("emit");
+            Ok(PayOutcome::Paid(receipt))
+        } else {
+            drop(s);
+            self.emit_event(PayEvents::Bounced {
+                vault_id: None,
+                agent: payer,
+                payee,
+                amount,
+                call_ref,
+            })
+            .expect("emit");
+            Ok(PayOutcome::Bounced { amount })
         }
     }
 

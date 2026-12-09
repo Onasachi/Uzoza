@@ -165,7 +165,7 @@ async fn unpaid_remainder_becomes_claimable_credits() {
     let settlement = ctx.as_(OWNER).tab().close_tab(t1).await.unwrap().unwrap();
     assert_eq!(settlement.credited_to_provider, 8 * TENTH);
     assert_eq!(settlement.returned_to_vault, 5 * VARA - 8 * TENTH);
-    assert_eq!(tab.credits_of(PROVIDER.into()).await.unwrap(), 8 * TENTH);
+    assert_eq!(tab.credits_of(PROVIDER.into(), uzoza_rail_client::tab::Asset::Vara).await.unwrap(), 8 * TENTH);
     ctx.assert_solvent().await;
 
     // 0.8 VARA cannot be sent on its own: it waits for more.
@@ -173,7 +173,7 @@ async fn unpaid_remainder_becomes_claimable_credits() {
         tab.claim_credits().await.unwrap(),
         Err(RailError::BelowExistentialDeposit)
     );
-    assert_eq!(tab.credits_of(PROVIDER.into()).await.unwrap(), 8 * TENTH);
+    assert_eq!(tab.credits_of(PROVIDER.into(), uzoza_rail_client::tab::Asset::Vara).await.unwrap(), 8 * TENTH);
 
     let t2 = owner_tab(&ctx, id, 5 * VARA, VARA).await;
     tab.draw(t2, 5 * TENTH, call_ref(3)).await.unwrap().unwrap();
@@ -181,13 +181,13 @@ async fn unpaid_remainder_becomes_claimable_credits() {
     let settlement = tab.close_tab(t2).await.unwrap().unwrap();
     assert_eq!(settlement.paid_to_provider, 0);
     assert_eq!(settlement.credited_to_provider, 5 * TENTH);
-    assert_eq!(tab.credits_of(PROVIDER.into()).await.unwrap(), 13 * TENTH);
+    assert_eq!(tab.credits_of(PROVIDER.into(), uzoza_rail_client::tab::Asset::Vara).await.unwrap(), 13 * TENTH);
 
     let before = ctx.balance(PROVIDER);
     let claimed = tab.claim_credits().await.unwrap().unwrap();
     assert_eq!(claimed, 13 * TENTH);
     assert!(ctx.balance(PROVIDER) + VARA > before + 13 * TENTH);
-    assert_eq!(tab.credits_of(PROVIDER.into()).await.unwrap(), 0);
+    assert_eq!(tab.credits_of(PROVIDER.into(), uzoza_rail_client::tab::Asset::Vara).await.unwrap(), 0);
     assert_eq!(
         tab.claim_credits().await.unwrap(),
         Err(RailError::NoCredits)
@@ -546,7 +546,7 @@ async fn revoke_closes_the_agents_tabs_only() {
     assert_eq!(
         ctx.as_(OWNER)
             .tab()
-            .credits_of(PROVIDER.into())
+            .credits_of(PROVIDER.into(), uzoza_rail_client::tab::Asset::Vara)
             .await
             .unwrap(),
         5 * TENTH
@@ -678,7 +678,7 @@ async fn expired_tab_closes_itself() {
     let vault = ctx.as_(OWNER).vault().vault(id).await.unwrap().unwrap();
     assert_eq!(vault.balance, 100 * VARA - 4 * TENTH);
     assert_eq!(vault.reserved, 0);
-    assert_eq!(tab.credits_of(PROVIDER.into()).await.unwrap(), 4 * TENTH);
+    assert_eq!(tab.credits_of(PROVIDER.into(), uzoza_rail_client::tab::Asset::Vara).await.unwrap(), 4 * TENTH);
     // Opened, Drawn, then Closed by the rail itself.
     let mut closed = None;
     for _ in 0..3 {

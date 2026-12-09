@@ -31,6 +31,29 @@ pub const MAX_RECEIPTS_PER_VAULT: usize = 128;
 pub const MAX_DIRECT_RECEIPTS: usize = 4_096;
 /// Most tabs open on one vault at a time.
 pub const MAX_OPEN_TABS_PER_VAULT: usize = 16;
+/// Most tokens the registry can hold. Bounded so the registry cannot grow
+/// without limit; the admin can only add, never remove.
+pub const MAX_TOKENS: usize = 16;
+
+/// What a vault holds. Every amount on a vault, its mandates, tabs and
+/// receipts is in this asset's smallest unit.
+#[sails_type]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Asset {
+    /// Native VARA (12 decimals).
+    Vara,
+    /// A registered VFT token program, such as WUSDT or WUSDC.
+    Token(ActorId),
+}
+
+/// A token the rail accepts.
+#[sails_type]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TokenInfo {
+    pub token: ActorId,
+    /// Per-vault deposit cap in the token's smallest unit. Raise-only.
+    pub vault_cap: u128,
+}
 
 /// Business errors returned to callers. A call that returns one of these
 /// makes no state change and moves no value.
@@ -118,15 +141,26 @@ pub enum RailError {
     /// The new deposit cap is not above the current one. The cap can only
     /// go up.
     CapNotRaised,
+    /// The call is for a different asset than the vault holds (a VARA call
+    /// on a token vault, or the reverse).
+    WrongAsset,
+    /// The token is not in the rail's registry.
+    TokenNotAllowed,
+    /// The token is already in the registry.
+    TokenAlreadyAdded,
+    /// The registry already holds the maximum number of tokens.
+    TooManyTokens,
 }
 
 pub type RailResult<T> = Result<T, RailError>;
 
-/// One owner's pot of VARA.
+/// One owner's pot of a single asset.
 #[sails_type]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VaultInfo {
     pub owner: ActorId,
+    /// The vault's asset, fixed at creation.
+    pub asset: Asset,
     /// Free balance: what can be paid out or withdrawn right now.
     pub balance: u128,
     /// Amount reserved in open tabs, including drawn but unsettled amounts.
@@ -134,6 +168,9 @@ pub struct VaultInfo {
     /// Amount sent to payees whose delivery is not yet confirmed. It is
     /// re-credited to `balance` if the transfer bounces.
     pub in_flight: u128,
+    /// Token deposits requested from the owner but not yet confirmed by the
+    /// token. Not owned by the rail until confirmed; counts toward the cap.
+    pub pending_in: u128,
 }
 
 /// What an agent key may spend from one vault.
@@ -189,6 +226,8 @@ pub enum ReceiptKind {
 pub struct Receipt {
     pub id: ReceiptId,
     pub kind: ReceiptKind,
+    /// What was paid. A provider must check this as well as the amount.
+    pub asset: Asset,
     /// `None` for `pay_direct`.
     pub vault_id: Option<VaultId>,
     /// `Some` for tab draws.
@@ -207,6 +246,8 @@ pub struct Receipt {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TabInfo {
     pub vault_id: VaultId,
+    /// The vault's asset.
+    pub asset: Asset,
     /// The vault owner or the agent key that opened it.
     pub opener: ActorId,
     pub provider: ActorId,
@@ -217,7 +258,9 @@ pub struct TabInfo {
     /// Total drawn so far.
     pub drawn: u128,
     /// Total paid out to the provider so far. `drawn - paid` is drawn but
-    /// not yet paid: it is paid once it reaches the existential deposit.
+    /// not yet paid: for VARA it is paid once it reaches the existential
+    /// deposit; for tokens every draw goes straight to the provider's
+    /// credits, so it is always zero.
     pub paid: u128,
     pub opened_at: u32,
     /// Block from which draws are refused and anyone can close the tab.
@@ -247,6 +290,7 @@ impl TabInfo {
 pub struct TabSettlement {
     pub tab_id: TabId,
     pub vault_id: VaultId,
+    pub asset: Asset,
     pub provider: ActorId,
     pub drawn: u128,
     /// Undrawn amount, back in the vault's free balance.
@@ -265,8 +309,13 @@ pub struct RailState {
     /// Proposed next admin, waiting to accept.
     pub pending_admin: Option<ActorId>,
     pub paused: bool,
-    /// Beta per-vault deposit cap. Set at deploy; the admin can only raise it.
+    /// Beta per-vault deposit cap for VARA vaults. Set at deploy; the admin
+    /// can only raise it.
     pub vault_cap: u128,
+    /// Accepted tokens and their per-vault caps. The admin can add tokens
+    /// and raise caps, never remove a token or lower a cap, so no vault can
+    /// be stranded.
+    pub tokens: BTreeMap<ActorId, u128>,
     pub next_vault_id: VaultId,
     pub vaults: BTreeMap<VaultId, VaultInfo>,
     pub vaults_by_owner: BTreeMap<ActorId, BTreeSet<VaultId>>,
@@ -288,9 +337,10 @@ pub struct RailState {
     pub tabs_by_vault: BTreeMap<VaultId, BTreeSet<TabId>>,
     /// Open tabs per provider, so a provider can find the tabs opened for it.
     pub tabs_by_provider: BTreeMap<ActorId, BTreeSet<TabId>>,
-    /// Amounts drawn from closed tabs that were too small to pay out at the
-    /// time. Each provider claims its own; nobody else can move them.
-    pub credits: BTreeMap<ActorId, u128>,
+    /// What providers can claim, per asset: VARA drawn from closed tabs
+    /// that was too small to pay out at the time, and every token draw.
+    /// Each provider claims its own; nobody else can move them.
+    pub credits: BTreeMap<(ActorId, Asset), u128>,
 }
 
 /// Smallest and largest possible actor ids, for range scans over
@@ -299,12 +349,13 @@ const ACTOR_MIN: ActorId = ActorId::zero();
 const ACTOR_MAX: ActorId = ActorId::new([0xff; 32]);
 
 impl RailState {
-    pub fn new(admin: ActorId, vault_cap: u128) -> Self {
+    pub fn new(admin: ActorId, vault_cap: u128, tokens: Vec<TokenInfo>) -> Self {
         Self {
             admin: Some(admin),
             pending_admin: None,
             paused: false,
             vault_cap,
+            tokens: tokens.into_iter().map(|t| (t.token, t.vault_cap)).collect(),
             next_vault_id: 1,
             vaults: BTreeMap::new(),
             vaults_by_owner: BTreeMap::new(),
@@ -358,18 +409,35 @@ impl RailState {
             .map(|((_, agent), _)| *agent)
     }
 
-    /// What the program owes: every vault's free and reserved balance plus
-    /// every provider's unclaimed credits. Must always equal the program's
-    /// own balance.
-    pub fn total_owed(&self) -> u128 {
+    /// What the program owes in `asset`: every vault's free and reserved
+    /// balance plus every provider's unclaimed credits. At rest it equals
+    /// the program's own balance of that asset.
+    pub fn total_owed(&self, asset: Asset) -> u128 {
         let vaults = self
             .vaults
             .values()
+            .filter(|v| v.asset == asset)
             .map(|v| v.balance.saturating_add(v.reserved))
             .fold(0u128, |acc, x| acc.saturating_add(x));
         self.credits
-            .values()
-            .fold(vaults, |acc, x| acc.saturating_add(*x))
+            .iter()
+            .filter(|((_, a), _)| *a == asset)
+            .fold(vaults, |acc, (_, x)| acc.saturating_add(*x))
+    }
+
+    /// The per-vault cap for `asset`, or `TokenNotAllowed`.
+    pub fn cap_of(&self, asset: Asset) -> RailResult<u128> {
+        match asset {
+            Asset::Vara => Ok(self.vault_cap),
+            Asset::Token(t) => self.tokens.get(&t).copied().ok_or(RailError::TokenNotAllowed),
+        }
+    }
+
+    /// Adds `amount` to `provider`'s credits in `asset`.
+    pub fn credit(&mut self, provider: ActorId, asset: Asset, amount: u128) {
+        if amount > 0 {
+            *self.credits.entry((provider, asset)).or_default() += amount;
+        }
     }
 
     pub fn open_tab_count(&self, vault_id: VaultId) -> usize {
@@ -407,18 +475,20 @@ impl RailState {
             .expect("a vault with open tabs cannot be closed");
         vault.reserved -= undrawn + unsettled;
         vault.balance += undrawn;
-        let pay_now = pay_provider_now && ensure_transferable(unsettled).is_ok();
+        // Only VARA can travel in a reply; token amounts always go to credits.
+        let pay_now = pay_provider_now
+            && tab.asset == Asset::Vara
+            && ensure_transferable(unsettled).is_ok();
         let (paid_to_provider, credited_to_provider) = if pay_now {
             (unsettled, 0)
         } else {
             (0, unsettled)
         };
-        if credited_to_provider > 0 {
-            *self.credits.entry(tab.provider).or_default() += credited_to_provider;
-        }
+        self.credit(tab.provider, tab.asset, credited_to_provider);
         Ok(TabSettlement {
             tab_id,
             vault_id: tab.vault_id,
+            asset: tab.asset,
             provider: tab.provider,
             drawn: tab.drawn,
             returned_to_vault: undrawn,
@@ -470,6 +540,7 @@ impl RailState {
     pub fn record_vault_receipt(
         &mut self,
         kind: ReceiptKind,
+        asset: Asset,
         vault_id: VaultId,
         tab_id: Option<TabId>,
         agent: ActorId,
@@ -482,6 +553,7 @@ impl RailState {
         let receipt = Receipt {
             id,
             kind,
+            asset,
             vault_id: Some(vault_id),
             tab_id,
             agent,
@@ -506,6 +578,7 @@ impl RailState {
     /// already checked that `call_ref` is unused by this payer.
     pub fn record_direct_receipt(
         &mut self,
+        asset: Asset,
         payer: ActorId,
         payee: ActorId,
         amount: u128,
@@ -524,6 +597,7 @@ impl RailState {
         let receipt = Receipt {
             id,
             kind: ReceiptKind::Direct,
+            asset,
             vault_id: None,
             tab_id: None,
             agent: payer,

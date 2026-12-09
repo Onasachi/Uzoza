@@ -5,13 +5,17 @@
 //! it serves, so a payer that disappears cannot leave it unpaid, and it can
 //! never take more than the tab.
 //!
-//! Draws below the existential deposit are allowed: they accrue on the tab
-//! and are paid out in the reply to the provider's own `draw` call once they
-//! reach it. Paying in the reply works for program providers as well as
-//! accounts. Whatever is still unpaid when the tab closes becomes credits
-//! the provider claims with `claim_credits`; nobody else can move them.
+//! VARA tabs: draws below the existential deposit are allowed: they accrue
+//! on the tab and are paid out in the reply to the provider's own `draw`
+//! call once they reach it. Paying in the reply works for program providers
+//! as well as accounts. Whatever is still unpaid when the tab closes becomes
+//! credits the provider claims with `claim_credits`.
+//!
+//! Token tabs: tokens cannot travel in a reply, so each draw moves straight
+//! into the provider's token credits, which it claims at any time with
+//! `claim_token_credits`. Nobody but the provider can move its credits.
 
-use crate::state::*;
+use crate::{state::*, token};
 use sails_rs::{
     cell::RefCell,
     meta::{HeaderLength, MINIMAL_HLEN, SailsMessageHeader, ServiceMeta, Version},
@@ -83,8 +87,25 @@ pub enum TabEvents {
     Closed(TabSettlement),
     CreditsClaimed {
         provider: ActorId,
+        asset: Asset,
         amount: u128,
     },
+    /// A token credit claim was refused by the token; the credits are back.
+    CreditsClaimFailed {
+        provider: ActorId,
+        asset: Asset,
+        amount: u128,
+    },
+}
+
+/// What `claim_token_credits` did.
+#[sails_type]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClaimOutcome {
+    /// The credits were sent to the provider.
+    Claimed { amount: u128 },
+    /// The token refused; the credits are still the provider's to claim.
+    Failed { amount: u128 },
 }
 
 /// The result of one draw.
@@ -92,9 +113,13 @@ pub enum TabEvents {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DrawOutcome {
     pub receipt: Receipt,
-    /// Paid to the provider in this reply.
+    /// VARA: paid to the provider in this reply. Tokens: always zero; the
+    /// draw went to `credited`.
     pub paid_out: u128,
-    /// Drawn but not yet paid, waiting to reach the existential deposit.
+    /// Token tabs: added to the provider's token credits by this draw.
+    pub credited: u128,
+    /// VARA: drawn but not yet paid, waiting to reach the existential
+    /// deposit. Tokens: always zero.
     pub unsettled: u128,
     /// What can still be drawn from the tab.
     pub remaining: u128,
@@ -146,7 +171,10 @@ impl TabService<'_> {
             if !is_valid_counterparty(provider) {
                 return Err(RailError::InvalidPayee);
             }
-            let owner = s.vault(vault_id)?.owner;
+            let (owner, asset) = {
+                let v = s.vault(vault_id)?;
+                (v.owner, v.asset)
+            };
             if opener != owner {
                 let mandate = s
                     .mandates
@@ -177,6 +205,7 @@ impl TabService<'_> {
             s.next_tab_id += 1;
             let tab = TabInfo {
                 vault_id,
+                asset,
                 opener,
                 provider,
                 limit,
@@ -243,20 +272,25 @@ impl TabService<'_> {
                 return Err(RailError::TabLimitExceeded);
             }
             tab.drawn += amount;
+            let asset = tab.asset;
             let unsettled = tab.unsettled();
-            let paid_out = if ensure_transferable(unsettled).is_ok() {
-                tab.paid += unsettled;
-                unsettled
-            } else {
-                0
+            // VARA is paid in this reply once it reaches the existential
+            // deposit. Tokens go straight to the provider's credits.
+            let (paid_out, credited) = match asset {
+                Asset::Vara if ensure_transferable(unsettled).is_ok() => (unsettled, 0),
+                Asset::Vara => (0, 0),
+                Asset::Token(_) => (0, unsettled),
             };
+            tab.paid += paid_out + credited;
             let (vault_id, unsettled, remaining) = (tab.vault_id, tab.unsettled(), tab.undrawn());
             if s.vault_ref_used(vault_id, call_ref) {
                 return Err(RailError::DuplicateCallRef);
             }
-            s.vault_mut(vault_id)?.reserved -= paid_out;
+            s.vault_mut(vault_id)?.reserved -= paid_out + credited;
+            s.credit(provider, asset, credited);
             let receipt = s.record_vault_receipt(
                 ReceiptKind::Draw,
+                asset,
                 vault_id,
                 Some(tab_id),
                 provider,
@@ -268,6 +302,7 @@ impl TabService<'_> {
             DrawOutcome {
                 receipt,
                 paid_out,
+                credited,
                 unsettled,
                 remaining,
             }
@@ -311,26 +346,67 @@ impl TabService<'_> {
         Ok(CommandReply::new(settlement).with_value(paid))
     }
 
-    /// Pays the caller all its credits from closed tabs, in the reply.
+    /// Pays the caller all its VARA credits from closed tabs, in the reply.
     /// Never pausable. Credits below the existential deposit stay until more
     /// accrue.
     #[export(unwrap_result)]
     pub fn claim_credits(&mut self) -> Result<CommandReply<u128>, RailError> {
         let provider = Syscall::message_source();
         ensure_no_value()?;
+        let key = (provider, Asset::Vara);
         let amount = {
             let mut s = self.state.borrow_mut();
-            let amount = s.credits.get(&provider).copied().unwrap_or(0);
+            let amount = s.credits.get(&key).copied().unwrap_or(0);
             if amount == 0 {
                 return Err(RailError::NoCredits);
             }
             ensure_transferable(amount)?;
-            s.credits.remove(&provider);
+            s.credits.remove(&key);
             amount
         };
-        self.emit_event(TabEvents::CreditsClaimed { provider, amount })
-            .expect("emit");
+        self.emit_event(TabEvents::CreditsClaimed {
+            provider,
+            asset: Asset::Vara,
+            amount,
+        })
+        .expect("emit");
         Ok(CommandReply::new(amount).with_value(amount))
+    }
+
+    /// Sends the caller all its credits in `token`. Never pausable by the
+    /// rail. If the token refuses (for example its own admin paused it), the
+    /// credits stay the provider's and the result is `Failed`.
+    #[export(unwrap_result)]
+    pub async fn claim_token_credits(&mut self, token: ActorId) -> Result<ClaimOutcome, RailError> {
+        let provider = Syscall::message_source();
+        ensure_no_value()?;
+        let asset = Asset::Token(token);
+        let key = (provider, asset);
+        let amount = {
+            let mut s = self.state.borrow_mut();
+            let amount = s.credits.remove(&key).unwrap_or(0);
+            if amount == 0 {
+                return Err(RailError::NoCredits);
+            }
+            amount
+        };
+        let moved = token::transfer(token, provider, amount).await;
+
+        // No error may be returned from here on.
+        let (outcome, event) = if moved == token::Moved::No {
+            self.state.borrow_mut().credit(provider, asset, amount);
+            (
+                ClaimOutcome::Failed { amount },
+                TabEvents::CreditsClaimFailed { provider, asset, amount },
+            )
+        } else {
+            (
+                ClaimOutcome::Claimed { amount },
+                TabEvents::CreditsClaimed { provider, asset, amount },
+            )
+        };
+        self.emit_event(event).expect("emit");
+        Ok(outcome)
     }
 
     /// One open tab.
@@ -363,13 +439,13 @@ impl TabService<'_> {
             .collect()
     }
 
-    /// Credits `provider` can claim.
+    /// Credits `provider` can claim in `asset`.
     #[export]
-    pub fn credits_of(&self, provider: ActorId) -> u128 {
+    pub fn credits_of(&self, provider: ActorId, asset: Asset) -> u128 {
         self.state
             .borrow()
             .credits
-            .get(&provider)
+            .get(&(provider, asset))
             .copied()
             .unwrap_or(0)
     }

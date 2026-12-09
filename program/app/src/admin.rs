@@ -1,8 +1,10 @@
-//! Admin service: incident pause, and raising the beta deposit cap.
+//! Admin service: incident pause, raising the beta deposit caps, and adding
+//! tokens.
 //!
-//! The admin can stop new deposits and new payments, and can raise the
-//! per-vault deposit cap. It cannot lower the cap, withdraw, change a
-//! mandate or payee, block a withdrawal, or touch any balance.
+//! The admin can stop new deposits and new payments, raise the per-vault
+//! deposit caps, and add tokens to the registry. It cannot lower a cap,
+//! remove a token, withdraw, change a mandate or payee, block a withdrawal,
+//! or touch any balance.
 //!
 //! The role is set to the deployer at deploy, can be handed over in two
 //! steps (`propose_admin`, then `accept_admin` by the new admin, so it can
@@ -48,6 +50,19 @@ pub enum AdminEvents {
         from: u128,
         to: u128,
     },
+    /// A token was added to the registry.
+    TokenAdded {
+        by: ActorId,
+        token: ActorId,
+        vault_cap: u128,
+    },
+    /// A token's per-vault cap went up from `from` to `to`.
+    TokenCapRaised {
+        by: ActorId,
+        token: ActorId,
+        from: u128,
+        to: u128,
+    },
 }
 
 /// Read-only snapshot of program-wide settings and limits.
@@ -58,7 +73,10 @@ pub struct RailConfig {
     /// Proposed new admin waiting to accept, if any.
     pub pending_admin: Option<ActorId>,
     pub paused: bool,
+    /// Per-vault cap for VARA vaults.
     pub vault_cap: u128,
+    /// Accepted tokens and their per-vault caps.
+    pub tokens: Vec<TokenInfo>,
     pub max_payees: u32,
     pub max_vaults_per_owner: u32,
     pub max_agents_per_vault: u32,
@@ -179,6 +197,48 @@ impl AdminService<'_> {
         Ok(())
     }
 
+    /// Adds `token` to the registry with a per-vault cap. Tokens can never
+    /// be removed, so no vault can be stranded.
+    #[export(unwrap_result)]
+    pub fn add_token(&mut self, token: ActorId, vault_cap: u128) -> Result<(), RailError> {
+        let by = self.ensure_admin()?;
+        {
+            let mut s = self.state.borrow_mut();
+            if !is_valid_counterparty(token) {
+                return Err(RailError::TokenNotAllowed);
+            }
+            if s.tokens.contains_key(&token) {
+                return Err(RailError::TokenAlreadyAdded);
+            }
+            if s.tokens.len() >= MAX_TOKENS {
+                return Err(RailError::TooManyTokens);
+            }
+            s.tokens.insert(token, vault_cap);
+        }
+        self.emit_event(AdminEvents::TokenAdded { by, token, vault_cap })
+            .expect("emit");
+        Ok(())
+    }
+
+    /// Raises a token's per-vault cap. Like the VARA cap, it can only go up.
+    #[export(unwrap_result)]
+    pub fn raise_token_cap(&mut self, token: ActorId, new_cap: u128) -> Result<(), RailError> {
+        let by = self.ensure_admin()?;
+        let from = {
+            let mut s = self.state.borrow_mut();
+            let cap = s.tokens.get_mut(&token).ok_or(RailError::TokenNotAllowed)?;
+            if new_cap <= *cap {
+                return Err(RailError::CapNotRaised);
+            }
+            let from = *cap;
+            *cap = new_cap;
+            from
+        };
+        self.emit_event(AdminEvents::TokenCapRaised { by, token, from, to: new_cap })
+            .expect("emit");
+        Ok(())
+    }
+
     #[export]
     pub fn config(&self) -> RailConfig {
         let s = self.state.borrow();
@@ -187,6 +247,11 @@ impl AdminService<'_> {
             pending_admin: s.pending_admin,
             paused: s.paused,
             vault_cap: s.vault_cap,
+            tokens: s
+                .tokens
+                .iter()
+                .map(|(t, c)| TokenInfo { token: *t, vault_cap: *c })
+                .collect(),
             max_payees: MAX_PAYEES as u32,
             max_vaults_per_owner: MAX_VAULTS_PER_OWNER as u32,
             max_agents_per_vault: MAX_AGENTS_PER_VAULT as u32,
@@ -196,10 +261,11 @@ impl AdminService<'_> {
         }
     }
 
-    /// What the program owes: all vault balances, reservations and provider
-    /// credits. Equals the program balance.
+    /// What the program owes in `asset`: all vault balances, reservations
+    /// and provider credits of that asset. At rest it equals the program's
+    /// balance of that asset.
     #[export]
-    pub fn total_owed(&self) -> u128 {
-        self.state.borrow().total_owed()
+    pub fn total_owed(&self, asset: Asset) -> u128 {
+        self.state.borrow().total_owed(asset)
     }
 }

@@ -38,6 +38,8 @@ keywords = ["gear", "sails", "smart-contracts", "wasm", "no-std"]
 categories = ["cryptography::cryptocurrencies", "no-std", "wasm"]
 
 [workspace.dependencies]
+# Same version sails-rs builds on; used directly only for gstd::errors.
+gstd = { version = "=2.0.0", default-features = false }
 sails-rs = "2.0.0"
 tokio = "1.52.3"
 uzoza-rail-app = { version = "0.1.0", path = "app" }

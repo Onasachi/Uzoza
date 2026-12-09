@@ -188,3 +188,121 @@ reserved gas, so a client that sends the estimate gets the auto-close.
 
 Lesson: run every exported call through a real node's gas estimator before
 deploying, not only gtest. The SDK's e2e suite does this.
+
+## Stablecoin vaults (WUSDT, WUSDC)
+
+Added before the first mainnet deploy (2026-12-09), because programs cannot
+be upgraded. **This is a deviation from the plan,** which left VFT tokens to
+phase 2.
+
+### What is on Vara mainnet
+
+| Token | Program | Decimals | Supply (2026-12-09) |
+| --- | --- | --- | --- |
+| WUSDT (Bridged Tether USD) | `0x4255ff4a…6243e` | 6 | about 11,376 |
+| WUSDC (Bridged USD Coin) | `0xd1de816d…71b6a` | 6 | 1 |
+
+Both run the same code, code id `0xe3dd0e57…06fa`. It is an awesome-sails VFT
+program built with Sails v1 at awesome-sails commit `269014d`, earlier than
+the 0.2.0 crate. The exact binary, fetched from chain storage and
+hash-checked, is `program/tests/fixtures/bridged_vft.wasm`. Every token test
+runs against it.
+
+### Model
+
+- **One asset per vault.** `VaultInfo.asset` is `Vara` or `Token(id)`, fixed at
+  creation. Mandate caps, tabs and receipts are all in that asset's units.
+- **Every receipt names its asset.** A provider must check the asset as well
+  as the amount, or a VARA payment could pass for a WUSDT one.
+- **Registry.** Tokens and their per-vault caps are set at deploy. The admin
+  can `add_token` and `raise_token_cap`, never remove a token or lower a cap,
+  so no vault can be stranded.
+- **Credits and debts per asset.** Credits are keyed by provider and asset.
+  `total_owed(asset)` is per asset; at rest it equals the rail's balance of
+  that asset (the token program's own record, for tokens).
+
+### Calling a Sails v1 program from Sails 2.0
+
+The rail builds token messages by hand: `("Vft", "Transfer", to, U256)` as
+SCALE, with the reply echoing the two names before the `bool` result
+(`app/src/token.rs`). Verified against live WUSDT (read-only queries) and
+against the fixture in gtest.
+
+### No error after an await
+
+A token move is a message to another program, so the rail waits for the
+reply. In Gear, state written before an `await` is already committed, so an
+error returned after it would undo only the second half. Every token method
+therefore runs all its checks first and then reports an outcome instead of
+failing: `TokenMove::{Done, Failed}`, `TokenClose::{Closed, Emptied, Failed}`,
+`PayOutcome::{Paid, Bounced}`, `ClaimOutcome::{Claimed, Failed}`.
+
+| Token answer | Outgoing (pay, withdraw, close, claim) | Incoming (`deposit_token`) |
+| --- | --- | --- |
+| Success, `true` | Sent | Credited |
+| Error reply, or `false` | Credited back; nothing moved | Not credited |
+| Unclear (no readable reply) | Counted as sent | Not credited |
+
+Unclear answers are resolved so the rail can only ever hold more than it
+owes, never less. `pay_direct_token` also counts an unclear answer as
+delivered, so the `call_ref` stays used and a retry cannot pay twice.
+
+### Flows
+
+| | VARA | Token |
+| --- | --- | --- |
+| Open | `create_vault` with value | `create_token_vault(token)` (empty) |
+| Deposit | `deposit` with value | `deposit_token`: owner `Vft/Approve`s the rail, the rail pulls with `TransferFrom` |
+| Withdraw | `withdraw`, value in the reply | `withdraw_token`: debit, send, credit back if refused |
+| Close | `close_vault` | `close_token_vault`; `Emptied` if a deposit arrived meanwhile |
+| Pay | `pay` (1-VARA floor) | `pay`, any amount: no existential deposit |
+| Direct | `pay_direct` with value | `pay_direct_token`: payer to payee via `TransferFrom`; the rail never holds it |
+| Tab draw | paid in the reply once 1 VARA is due | straight to the provider's credits; `claim_token_credits` at any time |
+
+`pending_in` counts a token deposit that has been requested but not yet
+confirmed. It counts toward the cap and blocks `close_token_vault`.
+
+### Trust in the bridge
+
+A stablecoin vault is only as safe as the token. The bridged token's admin
+(the Vara bridge) can `Pause` it, `Burn` from any account and `ApproveFrom`
+on anyone's behalf. While the token is paused, withdrawals from token vaults
+are refused by the token, not by the rail: they return `Failed`, nothing is
+lost, and they succeed once the token resumes (tested). UZOZA's
+self-custody rules hold for everything the rail controls; they cannot
+override the token's own admin.
+
+### Token quirks found in testing
+
+- **Sharded balance map.** Holders live in a map with admin-allocated
+  capacity (`AppendBalancesShard`, then `AllocateNextBalancesShard`;
+  capacities must have the form 2^n - 1, such as 1023). When it is full, an
+  account that has never held the token cannot receive any (`capacity
+  overflow`). On mainnet a payment to a brand-new WUSDT holder could be
+  refused until the bridge adds capacity; the rail reports it as `Bounced`
+  and credits everything back.
+- **Allowances expire** after `ExpiryPeriod` = 28,800 blocks (about a day) on
+  mainnet. `deposit_token` pulls at once, so this only matters if an owner
+  approves long before depositing.
+- **Calls returning `()`** get an empty automatic reply, with no echoed names.
+
+### Tests
+
+`tests/tokens.rs`, 13 tests on the real token code:
+
+- deposits, withdrawals and closes move real tokens;
+- refusals (no allowance, too small an allowance, too little balance, a
+  paused token) move nothing and credit everything back;
+- payments of 1 unit ($0.000001);
+- receipts carry the asset;
+- `pay_direct_token` never touches the rail's balance;
+- token tab draws become claimable credits at once;
+- a refused claim keeps the credits;
+- the admin cannot touch tokens, and withdrawals work while the rail is
+  paused;
+- the registry is add-only and the caps raise-only;
+- three random walks of 250 steps mixing every token and VARA operation
+  with pause toggles, both debts checked after every step.
+
+The custody guards in `self_custody.rs` pin every token movement to its only
+destination.

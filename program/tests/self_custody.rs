@@ -100,7 +100,7 @@ async fn rule_1_withdraw_works_at_all_times() {
     assert_eq!(
         ctx.as_(OWNER)
             .tab()
-            .credits_of(PROVIDER.into())
+            .credits_of(PROVIDER.into(), uzoza_rail_client::tab::Asset::Vara)
             .await
             .unwrap(),
         VARA / 2
@@ -173,7 +173,7 @@ async fn rule_2_admin_calls_change_no_balance() {
         (
             q.vault().vault(id).query().unwrap(),
             q.tab().tab(tab_id).query().unwrap(),
-            q.tab().credits_of(PROVIDER.into()).query().unwrap(),
+            q.tab().credits_of(PROVIDER.into(), uzoza_rail_client::tab::Asset::Vara).query().unwrap(),
             ctx.program_balance(),
         )
     };
@@ -251,12 +251,16 @@ fn rule_3_exported_surface_is_exactly_the_reviewed_one() {
         (
             "Vault",
             &[
+                "CloseTokenVault",
                 "CloseVault",
+                "CreateTokenVault",
                 "CreateVault",
                 "Deposit",
+                "DepositToken",
                 "Vault",
                 "VaultsOf",
                 "Withdraw",
+                "WithdrawToken",
             ][..],
         ),
         (
@@ -269,6 +273,7 @@ fn rule_3_exported_surface_is_exactly_the_reviewed_one() {
                 "DirectReceiptFor",
                 "Pay",
                 "PayDirect",
+                "PayDirectToken",
                 "ReceiptFor",
                 "RecentReceipts",
             ][..],
@@ -277,6 +282,7 @@ fn rule_3_exported_surface_is_exactly_the_reviewed_one() {
             "Tab",
             &[
                 "ClaimCredits",
+                "ClaimTokenCredits",
                 "CloseTab",
                 "CreditsOf",
                 "Draw",
@@ -286,15 +292,17 @@ fn rule_3_exported_surface_is_exactly_the_reviewed_one() {
                 "TabsOfProvider",
             ][..],
         ),
-        // The admin can pause, raise the deposit cap, hand the role over in
-        // two steps, and renounce. Nothing else.
+        // The admin can pause, raise deposit caps, add tokens, hand the role
+        // over in two steps, and renounce. Nothing else.
         (
             "Admin",
             &[
                 "AcceptAdmin",
+                "AddToken",
                 "Config",
                 "Pause",
                 "ProposeAdmin",
+                "RaiseTokenCap",
                 "RaiseVaultCap",
                 "Renounce",
                 "TotalOwed",
@@ -389,6 +397,33 @@ fn rule_3_value_leaves_only_through_reviewed_paths() {
             ("vault.rs".to_string(), 2),
         ])
     );
+    // Token movements, each pinned to its only destination:
+    // the single token message (carrying zero VARA)...
+    assert_eq!(count("send_bytes_for_reply("), one("token.rs", 1));
+    assert!(sources["token.rs"].contains("send_bytes_for_reply(token, payload, 0, REPLY_DEPOSIT)"));
+    // ...sent by `transfer` (the rail's own tokens) to the payee in `pay`,
+    // to the caller (checked to be the owner) in `withdraw_token` and
+    // `close_token_vault`, and to the provider claiming its own credits...
+    assert_eq!(count("token::transfer("), BTreeMap::from([
+        ("pay.rs".to_string(), 1),
+        ("tab.rs".to_string(), 1),
+        ("vault.rs".to_string(), 2),
+    ]));
+    assert_eq!(count("token::transfer(t, payee, amount)"), one("pay.rs", 1));
+    assert_eq!(count("token::transfer(token, caller, amount)"), one("vault.rs", 2));
+    assert_eq!(count("token::transfer(token, provider, amount)"), one("tab.rs", 1));
+    // ...and by `transfer_from` (someone's approved tokens): from the
+    // caller into the rail on `deposit_token`, and from the payer to the
+    // payee on `pay_direct_token`.
+    assert_eq!(count("token::transfer_from("), BTreeMap::from([
+        ("pay.rs".to_string(), 1),
+        ("vault.rs".to_string(), 1),
+    ]));
+    assert_eq!(
+        count("token::transfer_from(token, caller, Syscall::program_id(), amount)"),
+        one("vault.rs", 1)
+    );
+    assert_eq!(count("token::transfer_from(token, payer, payee, amount)"), one("pay.rs", 1));
     // No other syscall that moves value or replaces the program.
     for forbidden in [
         "exit(",
@@ -518,7 +553,7 @@ async fn rule_7_no_pooled_provider_balance_anyone_else_can_release() {
     assert_eq!(
         ctx.as_(STRANGER)
             .tab()
-            .credits_of(PROVIDER.into())
+            .credits_of(PROVIDER.into(), uzoza_rail_client::tab::Asset::Vara)
             .await
             .unwrap(),
         VARA / 2

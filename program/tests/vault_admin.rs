@@ -414,7 +414,7 @@ async fn total_owed_tracks_program_balance() {
         .unwrap()
         .unwrap();
 
-    let owed = ctx.as_(ADMIN).admin().total_owed().await.unwrap();
+    let owed = ctx.as_(ADMIN).admin().total_owed(uzoza_rail_client::admin::Asset::Vara).await.unwrap();
     assert_eq!(owed, 45 * VARA);
     ctx.assert_solvent().await;
 }

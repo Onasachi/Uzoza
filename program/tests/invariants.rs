@@ -458,7 +458,7 @@ async fn check_invariants(w: &World, n: usize) {
         .sum();
     assert_eq!(indexed, open_tabs, "step {n}: provider index out of sync");
     // 1. Solvency.
-    let owed = q.admin().total_owed().query().unwrap();
+    let owed = q.admin().total_owed(uzoza_rail_client::admin::Asset::Vara).query().unwrap();
     assert_eq!(
         owed,
         w.ctx.program_balance(),
@@ -567,7 +567,7 @@ async fn run(seed: u64, steps: usize) {
         let _ = w.ctx.as_(p).tab().claim_credits().await.unwrap();
     }
     check_invariants(&w, steps).await;
-    let owed = q.admin().total_owed().query().unwrap();
+    let owed = q.admin().total_owed(uzoza_rail_client::admin::Asset::Vara).query().unwrap();
     // Only provider credits too small to send (below ED) can remain.
     assert!(
         owed < PROVIDERS.len() as u128 * ED,

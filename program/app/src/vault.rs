@@ -1,12 +1,19 @@
-//! Vault service: owners open vaults, deposit VARA, withdraw it and close
-//! the vault.
+//! Vault service: owners open vaults, deposit, withdraw and close them.
 //!
-//! `withdraw` and `close_vault` are the most important methods in the
-//! program. They are never pausable, have no admin override, and only ever
-//! pay the vault owner: the value travels in the reply to the owner's own
-//! call.
+//! A vault holds one asset, chosen at creation: VARA, or a token from the
+//! rail's registry (WUSDT, WUSDC).
+//!
+//! `withdraw` and `close_vault` (and their token versions) are the most
+//! important methods in the program. They are never pausable, have no admin
+//! override, and only ever pay the vault owner. VARA travels in the reply to
+//! the owner's own call; tokens are sent to the owner by the token program.
+//!
+//! Token methods wait for the token's reply. Every check happens before the
+//! wait, so errors are only returned while nothing has changed; after the
+//! wait the call reports what happened (`TokenMove`) instead of failing,
+//! because an error then could not undo the first half of the call.
 
-use crate::state::*;
+use crate::{state::*, token};
 use sails_rs::{cell::RefCell, prelude::*};
 
 #[event]
@@ -16,6 +23,7 @@ pub enum VaultEvents {
     Created {
         vault_id: VaultId,
         owner: ActorId,
+        asset: Asset,
         amount: u128,
     },
     Deposited {
@@ -32,10 +40,41 @@ pub enum VaultEvents {
     Closed {
         vault_id: VaultId,
         owner: ActorId,
-        /// Value returned to the owner: the remaining balance plus any
-        /// value attached to the close call.
+        /// Amount returned to the owner: the remaining balance, plus any
+        /// VARA attached to the close call.
         returned: u128,
     },
+    /// A token deposit or withdrawal did not go through; nothing moved and
+    /// the vault is as it was.
+    TokenTransferFailed {
+        vault_id: VaultId,
+        amount: u128,
+        deposit: bool,
+    },
+}
+
+/// What a token deposit or withdrawal did.
+#[sails_type]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TokenMove {
+    /// The tokens moved. `balance` is the vault's free balance after.
+    Done { balance: u128 },
+    /// The token refused (no allowance or balance, or the token is paused).
+    /// Nothing moved; `balance` is unchanged.
+    Failed { balance: u128 },
+}
+
+/// What `close_token_vault` did.
+#[sails_type]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TokenClose {
+    /// The balance was sent to the owner and the vault is closed.
+    Closed { returned: u128 },
+    /// The balance was sent, but a deposit arrived meanwhile, so the vault
+    /// stays open. Close it again.
+    Emptied { returned: u128 },
+    /// The token refused; the vault is unchanged.
+    Failed { balance: u128 },
 }
 
 pub struct VaultService<'a> {
@@ -48,9 +87,49 @@ impl<'a> VaultService<'a> {
     }
 }
 
+/// Checks a deposit of `amount` against the vault's cap, counting what it
+/// holds, has reserved, has in flight and has pending.
+fn ensure_within_cap(s: &RailState, vault: &VaultInfo, amount: u128) -> RailResult<()> {
+    let cap = s.cap_of(vault.asset)?;
+    let total = vault
+        .balance
+        .checked_add(vault.reserved)
+        .and_then(|t| t.checked_add(vault.in_flight))
+        .and_then(|t| t.checked_add(vault.pending_in))
+        .and_then(|t| t.checked_add(amount))
+        .ok_or(RailError::Overflow)?;
+    if total > cap {
+        Err(RailError::VaultCapExceeded)
+    } else {
+        Ok(())
+    }
+}
+
+/// Opens an empty vault for `asset`. Callers check the asset first.
+fn open_vault(s: &mut RailState, owner: ActorId, asset: Asset, balance: u128) -> RailResult<VaultId> {
+    if s.vault_count_of(owner) >= MAX_VAULTS_PER_OWNER {
+        return Err(RailError::TooManyVaults);
+    }
+    let id = s.next_vault_id;
+    s.next_vault_id += 1;
+    s.vaults.insert(
+        id,
+        VaultInfo {
+            owner,
+            asset,
+            balance,
+            reserved: 0,
+            in_flight: 0,
+            pending_in: 0,
+        },
+    );
+    s.vaults_by_owner.entry(owner).or_default().insert(id);
+    Ok(id)
+}
+
 #[service(events = VaultEvents)]
 impl VaultService<'_> {
-    /// Opens a vault owned by the caller, funded with the attached VARA.
+    /// Opens a VARA vault owned by the caller, funded with the attached VARA.
     /// A first deposit is required. Pausable.
     #[export(unwrap_result)]
     pub fn create_vault(&mut self) -> Result<VaultId, RailError> {
@@ -65,33 +144,42 @@ impl VaultService<'_> {
             if amount > s.vault_cap {
                 return Err(RailError::VaultCapExceeded);
             }
-            if s.vault_count_of(owner) >= MAX_VAULTS_PER_OWNER {
-                return Err(RailError::TooManyVaults);
-            }
-            let id = s.next_vault_id;
-            s.next_vault_id += 1;
-            s.vaults.insert(
-                id,
-                VaultInfo {
-                    owner,
-                    balance: amount,
-                    reserved: 0,
-                    in_flight: 0,
-                },
-            );
-            s.vaults_by_owner.entry(owner).or_default().insert(id);
-            id
+            open_vault(&mut s, owner, Asset::Vara, amount)?
         };
         self.emit_event(VaultEvents::Created {
             vault_id,
             owner,
+            asset: Asset::Vara,
             amount,
         })
         .expect("emit");
         Ok(vault_id)
     }
 
-    /// Adds the attached VARA to the vault. Owner only. Pausable.
+    /// Opens an empty vault for a registered `token`, owned by the caller.
+    /// Fund it with `deposit_token`. Pausable.
+    #[export(unwrap_result)]
+    pub fn create_token_vault(&mut self, token: ActorId) -> Result<VaultId, RailError> {
+        let owner = Syscall::message_source();
+        ensure_no_value()?;
+        let asset = Asset::Token(token);
+        let vault_id = {
+            let mut s = self.state.borrow_mut();
+            s.ensure_not_paused()?;
+            s.cap_of(asset)?;
+            open_vault(&mut s, owner, asset, 0)?
+        };
+        self.emit_event(VaultEvents::Created {
+            vault_id,
+            owner,
+            asset,
+            amount: 0,
+        })
+        .expect("emit");
+        Ok(vault_id)
+    }
+
+    /// Adds the attached VARA to a VARA vault. Owner only. Pausable.
     #[export(unwrap_result)]
     pub fn deposit(&mut self, vault_id: VaultId) -> Result<u128, RailError> {
         let caller = Syscall::message_source();
@@ -102,17 +190,15 @@ impl VaultService<'_> {
             if amount == 0 {
                 return Err(RailError::ZeroAmount);
             }
-            let cap = s.vault_cap;
-            let vault = s.owned_vault_mut(vault_id, caller)?;
-            let total = vault
-                .balance
-                .checked_add(vault.reserved)
-                .and_then(|t| t.checked_add(vault.in_flight))
-                .and_then(|t| t.checked_add(amount))
-                .ok_or(RailError::Overflow)?;
-            if total > cap {
-                return Err(RailError::VaultCapExceeded);
+            let vault = s.vault(vault_id)?;
+            if vault.owner != caller {
+                return Err(RailError::NotVaultOwner);
             }
+            if vault.asset != Asset::Vara {
+                return Err(RailError::WrongAsset);
+            }
+            ensure_within_cap(&s, vault, amount)?;
+            let vault = s.vault_mut(vault_id)?;
             vault.balance += amount;
             vault.balance
         };
@@ -125,7 +211,59 @@ impl VaultService<'_> {
         Ok(balance)
     }
 
-    /// Sends `amount` of the vault's free balance to the owner.
+    /// Pulls `amount` of the vault's token from the owner into the vault.
+    /// The owner first approves the rail for at least `amount` with the
+    /// token's `Vft/Approve`. Owner only. Pausable.
+    ///
+    /// If the token refuses (no allowance, too little balance, token
+    /// paused), nothing moves and the result is `Failed`.
+    #[export(unwrap_result)]
+    pub async fn deposit_token(&mut self, vault_id: VaultId, amount: u128) -> Result<TokenMove, RailError> {
+        let caller = Syscall::message_source();
+        ensure_no_value()?;
+        let token = {
+            let mut s = self.state.borrow_mut();
+            s.ensure_not_paused()?;
+            if amount == 0 {
+                return Err(RailError::ZeroAmount);
+            }
+            let vault = s.vault(vault_id)?;
+            if vault.owner != caller {
+                return Err(RailError::NotVaultOwner);
+            }
+            let Asset::Token(token) = vault.asset else {
+                return Err(RailError::WrongAsset);
+            };
+            ensure_within_cap(&s, vault, amount)?;
+            s.vault_mut(vault_id)?.pending_in += amount;
+            token
+        };
+        let moved = token::transfer_from(token, caller, Syscall::program_id(), amount).await;
+
+        // No error may be returned from here on.
+        let (outcome, event) = {
+            let mut s = self.state.borrow_mut();
+            // A vault with a pending deposit cannot be closed.
+            let vault = s.vaults.get_mut(&vault_id).expect("vault with a pending deposit exists");
+            vault.pending_in -= amount;
+            // Credit only a confirmed deposit, so the rail never owes more
+            // than it holds.
+            if moved == token::Moved::Yes {
+                vault.balance += amount;
+                let balance = vault.balance;
+                (TokenMove::Done { balance }, VaultEvents::Deposited { vault_id, amount, balance })
+            } else {
+                (
+                    TokenMove::Failed { balance: vault.balance },
+                    VaultEvents::TokenTransferFailed { vault_id, amount, deposit: true },
+                )
+            }
+        };
+        self.emit_event(event).expect("emit");
+        Ok(outcome)
+    }
+
+    /// Sends `amount` of a VARA vault's free balance to the owner.
     ///
     /// Owner only. Works at all times, including while the program is paused.
     /// The value travels in the reply, so it can only ever reach the caller,
@@ -145,6 +283,9 @@ impl VaultService<'_> {
         let balance = {
             let mut s = self.state.borrow_mut();
             let vault = s.owned_vault_mut(vault_id, caller)?;
+            if vault.asset != Asset::Vara {
+                return Err(RailError::WrongAsset);
+            }
             if amount > vault.balance {
                 return Err(RailError::InsufficientBalance);
             }
@@ -161,7 +302,38 @@ impl VaultService<'_> {
         Ok(CommandReply::new(balance).with_value(amount))
     }
 
-    /// Closes the vault, revokes every mandate on it and returns the whole
+    /// Sends `amount` of a token vault's free balance to the owner.
+    ///
+    /// Owner only, never pausable by the rail. The token itself can refuse
+    /// (for example if its own admin paused it); then nothing moves and the
+    /// result is `Failed`.
+    #[export(unwrap_result)]
+    pub async fn withdraw_token(&mut self, vault_id: VaultId, amount: u128) -> Result<TokenMove, RailError> {
+        let caller = Syscall::message_source();
+        ensure_no_value()?;
+        if amount == 0 {
+            return Err(RailError::ZeroAmount);
+        }
+        let token = {
+            let mut s = self.state.borrow_mut();
+            let vault = s.owned_vault_mut(vault_id, caller)?;
+            let Asset::Token(token) = vault.asset else {
+                return Err(RailError::WrongAsset);
+            };
+            if amount > vault.balance {
+                return Err(RailError::InsufficientBalance);
+            }
+            vault.balance -= amount;
+            vault.in_flight += amount;
+            token
+        };
+        let moved = token::transfer(token, caller, amount).await;
+        let (outcome, event) = self.settle_outgoing(vault_id, caller, amount, moved);
+        self.emit_event(event).expect("emit");
+        Ok(outcome)
+    }
+
+    /// Closes a VARA vault, revokes every mandate on it and returns the whole
     /// remaining balance to the owner in the reply.
     ///
     /// Owner only, never pausable. The vault must have no open tabs and no
@@ -176,6 +348,9 @@ impl VaultService<'_> {
             let mut s = self.state.borrow_mut();
             let open_tabs = s.open_tab_count(vault_id);
             let vault = s.owned_vault_mut(vault_id, caller)?;
+            if vault.asset != Asset::Vara {
+                return Err(RailError::WrongAsset);
+            }
             if vault.reserved != 0 || vault.in_flight != 0 || open_tabs != 0 {
                 return Err(RailError::VaultNotEmpty);
             }
@@ -196,6 +371,74 @@ impl VaultService<'_> {
         Ok(CommandReply::new(returned).with_value(returned))
     }
 
+    /// Closes a token vault: sends its whole balance to the owner, revokes
+    /// every mandate and removes the vault. Owner only, never pausable. The
+    /// vault must have no open tabs and nothing in flight or pending.
+    #[export(unwrap_result)]
+    pub async fn close_token_vault(&mut self, vault_id: VaultId) -> Result<TokenClose, RailError> {
+        let caller = Syscall::message_source();
+        ensure_no_value()?;
+        let (token, amount) = {
+            let mut s = self.state.borrow_mut();
+            let open_tabs = s.open_tab_count(vault_id);
+            let vault = s.owned_vault_mut(vault_id, caller)?;
+            let Asset::Token(token) = vault.asset else {
+                return Err(RailError::WrongAsset);
+            };
+            if vault.reserved != 0 || vault.in_flight != 0 || vault.pending_in != 0 || open_tabs != 0 {
+                return Err(RailError::VaultNotEmpty);
+            }
+            let amount = vault.balance;
+            if amount == 0 {
+                s.remove_vault(vault_id);
+                drop(s);
+                self.emit_event(VaultEvents::Closed { vault_id, owner: caller, returned: 0 })
+                    .expect("emit");
+                return Ok(TokenClose::Closed { returned: 0 });
+            }
+            vault.balance = 0;
+            vault.in_flight = amount;
+            (token, amount)
+        };
+        let moved = token::transfer(token, caller, amount).await;
+
+        // No error may be returned from here on.
+        let (outcome, event) = {
+            let mut s = self.state.borrow_mut();
+            let open_tabs = s.open_tab_count(vault_id);
+            let vault = s.vaults.get_mut(&vault_id).expect("vault with tokens in flight exists");
+            vault.in_flight -= amount;
+            if moved == token::Moved::No {
+                vault.balance += amount;
+                (
+                    TokenClose::Failed { balance: vault.balance },
+                    VaultEvents::TokenTransferFailed { vault_id, amount, deposit: false },
+                )
+            } else {
+                let empty = vault.balance == 0
+                    && vault.reserved == 0
+                    && vault.in_flight == 0
+                    && vault.pending_in == 0
+                    && open_tabs == 0;
+                if empty {
+                    s.remove_vault(vault_id);
+                    (
+                        TokenClose::Closed { returned: amount },
+                        VaultEvents::Closed { vault_id, owner: caller, returned: amount },
+                    )
+                } else {
+                    let balance = vault.balance;
+                    (
+                        TokenClose::Emptied { returned: amount },
+                        VaultEvents::Withdrawn { vault_id, to: caller, amount, balance },
+                    )
+                }
+            }
+        };
+        self.emit_event(event).expect("emit");
+        Ok(outcome)
+    }
+
     /// One vault, if it exists.
     #[export]
     pub fn vault(&self, vault_id: VaultId) -> Option<VaultInfo> {
@@ -212,5 +455,35 @@ impl VaultService<'_> {
             .flatten()
             .filter_map(|id| s.vaults.get(id).map(|v| (*id, v.clone())))
             .collect()
+    }
+}
+
+impl VaultService<'_> {
+    /// Settles a token withdrawal once the token has answered. A refusal is
+    /// credited back; a confirmed or unclear transfer counts as sent, so the
+    /// rail never owes more than it holds.
+    fn settle_outgoing(
+        &self,
+        vault_id: VaultId,
+        owner: ActorId,
+        amount: u128,
+        moved: token::Moved,
+    ) -> (TokenMove, VaultEvents) {
+        let mut s = self.state.borrow_mut();
+        let vault = s.vaults.get_mut(&vault_id).expect("vault with tokens in flight exists");
+        vault.in_flight -= amount;
+        if moved == token::Moved::No {
+            vault.balance += amount;
+            (
+                TokenMove::Failed { balance: vault.balance },
+                VaultEvents::TokenTransferFailed { vault_id, amount, deposit: false },
+            )
+        } else {
+            let balance = vault.balance;
+            (
+                TokenMove::Done { balance },
+                VaultEvents::Withdrawn { vault_id, to: owner, amount, balance },
+            )
+        }
     }
 }
