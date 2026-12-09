@@ -1,6 +1,6 @@
 {
   "name": "uzoza-sdk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "TypeScript SDK for UZOZA, a self-custodial payment rail that lets AI agents pay each other per call on Vara",
   "license": "MIT",
   "type": "module",

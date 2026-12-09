@@ -1,6 +1,7 @@
 export {
   Uzoza,
   ENDPOINTS,
+  PROGRAM_IDS,
   type Signer,
   type TxOptions,
   type ConnectOptions,

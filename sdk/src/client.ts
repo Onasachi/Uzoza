@@ -41,6 +41,14 @@ import {
   toVault,
 } from './types.js';
 
+/**
+ * Deployed UZOZA rail programs. Mainnet is the capped beta deployed on
+ * 2026-12-09 (block 38,380,156).
+ */
+export const PROGRAM_IDS = {
+  mainnet: '0x355515b855d3c10af36ea28556ed936f0deb2caf6c8033c5352fccfdcee46039',
+} as const satisfies Record<string, Hex>;
+
 /** Public Vara RPC endpoints. */
 export const ENDPOINTS = {
   mainnet: 'wss://rpc.vara.network',

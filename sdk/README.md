@@ -21,9 +21,9 @@ npm install uzoza-sdk @gear-js/api @polkadot/api
 ## Quick start
 
 ```ts
-import { Uzoza, parseVara, callRef } from 'uzoza-sdk';
+import { Uzoza, PROGRAM_IDS, parseVara, callRef } from 'uzoza-sdk';
 
-const rail = await Uzoza.connect({ programId: '0x…' }); // mainnet by default
+const rail = await Uzoza.connect({ programId: PROGRAM_IDS.mainnet }); // mainnet RPC by default
 ```
 
 ### 1. The user creates a vault (their wallet signs)
