@@ -204,27 +204,27 @@ impl Ctx {
 
     pub fn mint(&self, to: impl Into<ActorId>, amount: u128) {
         self.vft(TOKEN_ADMIN, "VftAdmin", "Mint", (to.into(), U256::from(amount)))
-            .unwrap_or_else(|e| panic!("mint: {e}"));
+            .unwrap_or_else(|e| std::panic!("mint: {e}"));
     }
 
     pub fn approve(&self, owner: u64, amount: u128) {
         let ok = self
             .vft(owner, "Vft", "Approve", (self.program_id, U256::from(amount)))
-            .unwrap_or_else(|e| panic!("approve: {e}"));
+            .unwrap_or_else(|e| std::panic!("approve: {e}"));
         assert!(bool::decode(&mut &ok[..]).is_ok());
     }
 
     pub fn token_balance(&self, who: impl Into<ActorId>) -> u128 {
         let reply = self
             .vft(STRANGER, "Vft", "BalanceOf", who.into())
-            .unwrap_or_else(|e| panic!("balance_of: {e}"));
+            .unwrap_or_else(|e| std::panic!("balance_of: {e}"));
         U256::decode(&mut &reply[..]).unwrap().as_u128()
     }
 
     /// Pauses or resumes the token, as the bridge's admin could on mainnet.
     pub fn set_token_paused(&self, paused: bool) {
         let method = if paused { "Pause" } else { "Resume" };
-        self.vft(TOKEN_ADMIN, "VftAdmin", method, ()).unwrap_or_else(|e| panic!("pause/resume: {e}"));
+        self.vft(TOKEN_ADMIN, "VftAdmin", method, ()).unwrap_or_else(|e| std::panic!("pause/resume: {e}"));
     }
 
     /// The token invariant: what the rail owes in the token equals the
