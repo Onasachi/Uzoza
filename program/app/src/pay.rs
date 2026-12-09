@@ -47,6 +47,10 @@ pub enum PayOutcome {
     /// vault and the mandate budget. `pay_direct`: the amount is back with
     /// the payer, in the reply. The `call_ref` can be used again.
     Bounced { amount: u128 },
+    /// The reply has not arrived yet. The rail settles the payment the
+    /// moment it does; check `receipt_for` / `direct_receipt_for` later. The
+    /// `call_ref` stays used until then.
+    Pending,
 }
 
 pub struct PayService<'a> {
@@ -110,14 +114,75 @@ pub fn authorize_and_debit(
     Ok(asset)
 }
 
+/// Settles a `pay` once the payee (VARA) or token has answered. Runs in the
+/// reply hook; must not panic. `returned` is what came back: all of it if
+/// the transfer was refused, none if it was delivered.
+#[allow(clippy::too_many_arguments)]
+fn settle_pay(
+    state: &RefCell<RailState>,
+    asset: Asset,
+    vault_id: VaultId,
+    agent: ActorId,
+    payee: ActorId,
+    amount: u128,
+    call_ref: H256,
+    now: u32,
+    returned: u128,
+) -> PayOutcome {
+    let mut s = state.borrow_mut();
+    s.pending_refs.remove(&(vault_id, call_ref));
+    // A vault with value in flight cannot be closed, so it exists.
+    if let Some(vault) = s.vaults.get_mut(&vault_id) {
+        vault.in_flight = vault.in_flight.saturating_sub(amount);
+        vault.balance = vault.balance.saturating_add(returned);
+    }
+    if returned == 0 {
+        PayOutcome::Paid(s.record_vault_receipt(
+            ReceiptKind::Pay,
+            asset,
+            vault_id,
+            None,
+            agent,
+            payee,
+            amount,
+            call_ref,
+            now,
+        ))
+    } else {
+        if let Some(m) = s.mandates.get_mut(&(vault_id, agent)) {
+            m.refund(returned, now);
+        }
+        PayOutcome::Bounced { amount: returned }
+    }
+}
+
 #[service(events = PayEvents)]
 impl PayService<'_> {
+    /// Emits the event for a settled payment. Nothing is emitted while it
+    /// is pending.
+    fn emit_outcome(&mut self, vault_id: Option<VaultId>, agent: ActorId, payee: ActorId, call_ref: H256, outcome: &PayOutcome) {
+        let event = match outcome {
+            PayOutcome::Paid(receipt) => PayEvents::Paid(receipt.clone()),
+            PayOutcome::Bounced { amount } => PayEvents::Bounced {
+                vault_id,
+                agent,
+                payee,
+                amount: *amount,
+                call_ref,
+            },
+            PayOutcome::Pending => return,
+        };
+        self.emit_event(event).expect("emit");
+    }
     /// Pays `amount` from `vault_id` to `payee`, signed by an agent key
     /// holding a mandate on the vault.
     ///
     /// Errors are returned before any value moves. Once sent, the call
-    /// returns `Paid` with the receipt, or `Bounced` if the payee did not
-    /// accept the value, in which case everything is credited back.
+    /// returns `Paid` with the receipt, or `Bounced` if the payee (or the
+    /// token) did not accept it, in which case everything is credited back.
+    /// The books are settled in the reply hook, so they are right even if
+    /// this call runs out of gas after sending; `Pending` means the reply
+    /// has not arrived yet and is settled the moment it does.
     #[export(unwrap_result)]
     pub async fn pay(
         &mut self,
@@ -129,7 +194,7 @@ impl PayService<'_> {
         let agent = Syscall::message_source();
         let now = Syscall::block_height();
         ensure_no_value()?;
-        // 8. Debit state first, then send the value...
+        // 8. Debit state first, then send...
         let asset = authorize_and_debit(
             &mut self.state.borrow_mut(),
             agent,
@@ -139,64 +204,36 @@ impl PayService<'_> {
             call_ref,
             now,
         )?;
-        let returned = match asset {
-            Asset::Vara => transfer(payee, amount).await,
-            // A refused token transfer moved nothing: all of it is "returned".
-            // A confirmed or unclear one counts as delivered, so the rail
-            // never owes more than it holds.
-            Asset::Token(t) => match token::transfer(t, payee, amount).await {
-                token::Moved::No => amount,
-                token::Moved::Yes | token::Moved::Unknown => 0,
-            },
+        let state = for_hook(self.state);
+        let (destination, payload, gas, value) = match asset {
+            // VARA goes to the payee with zero gas.
+            Asset::Vara => (payee, vec![], Some(0), amount),
+            Asset::Token(t) => (t, token::transfer(payee, amount), None, 0),
         };
-
-        // ...then settle. No error may be returned from here on.
-        let outcome = {
-            let mut s = self.state.borrow_mut();
-            s.pending_refs.remove(&(vault_id, call_ref));
-            // A vault with value in flight cannot be closed.
-            let vault = s
-                .vaults
-                .get_mut(&vault_id)
-                .expect("vault with a payment in flight exists");
-            vault.in_flight -= amount;
-            if returned == 0 {
-                PayOutcome::Paid(s.record_vault_receipt(
-                    ReceiptKind::Pay,
-                    asset,
-                    vault_id,
-                    None,
-                    agent,
-                    payee,
-                    amount,
-                    call_ref,
-                    now,
-                ))
-            } else {
-                vault.balance += returned;
-                if let Some(m) = s.mandates.get_mut(&(vault_id, agent)) {
-                    m.refund(returned, now);
-                }
-                PayOutcome::Bounced { amount: returned }
-            }
-        };
-        let event = match &outcome {
-            PayOutcome::Paid(receipt) => PayEvents::Paid(receipt.clone()),
-            PayOutcome::Bounced { amount } => PayEvents::Bounced {
-                vault_id: Some(vault_id),
-                agent,
-                payee,
-                amount: *amount,
-                call_ref,
-            },
-        };
-        self.emit_event(event).expect("emit");
+        // ...and settle in the reply hook.
+        let outcome = send_settled(destination, payload, gas, value, move |reply| {
+            let returned = match asset {
+                Asset::Vara => vara_returned(amount, reply.as_ref()),
+                // A refusal moved nothing: all of it is returned. A confirmed
+                // or unclear transfer counts as delivered, so the rail never
+                // owes more than it holds.
+                Asset::Token(_) => match token::moved(token::TRANSFER, reply.as_ref()) {
+                    token::Moved::No => amount,
+                    token::Moved::Yes | token::Moved::Unknown => 0,
+                },
+            };
+            settle_pay(state, asset, vault_id, agent, payee, amount, call_ref, now, returned)
+        })
+        .await
+        .unwrap_or(PayOutcome::Pending);
+        self.emit_outcome(Some(vault_id), agent, payee, call_ref, &outcome);
         Ok(outcome)
     }
 
     /// Forwards the attached VARA to `payee` and records a receipt. No vault
     /// needed: this is how agent programs pay with a single message. If the
-    /// payee does not accept the value it is returned in the reply.
+    /// payee does not accept the value it is returned in the reply; if this
+    /// call cannot finish, it waits in the payer's credits (`claim_credits`).
     #[export(unwrap_result)]
     pub async fn pay_direct(
         &mut self,
@@ -220,36 +257,33 @@ impl PayService<'_> {
             }
             s.pending_direct.insert((payer, call_ref));
         }
-        let returned = transfer(payee, amount).await;
-
-        // No error may be returned from here on.
-        let mut s = self.state.borrow_mut();
-        s.pending_direct.remove(&(payer, call_ref));
-        if returned == 0 {
-            let receipt = s.record_direct_receipt(Asset::Vara, payer, payee, amount, call_ref, now);
-            drop(s);
-            self.emit_event(PayEvents::Paid(receipt.clone()))
-                .expect("emit");
-            Ok(CommandReply::new(PayOutcome::Paid(receipt)))
-        } else {
-            drop(s);
-            self.emit_event(PayEvents::Bounced {
-                vault_id: None,
-                agent: payer,
-                payee,
-                amount: returned,
-                call_ref,
-            })
-            .expect("emit");
-            let reply = CommandReply::new(PayOutcome::Bounced { amount: returned });
-            // A refund below the existential deposit cannot be sent; it can
-            // only arise from a partial bounce, which Vara does not produce.
-            if ensure_transferable(returned).is_ok() {
-                Ok(reply.with_value(returned))
+        let state = for_hook(self.state);
+        let outcome = send_settled(payee, vec![], Some(0), amount, move |reply| {
+            let returned = vara_returned(amount, reply.as_ref());
+            let mut s = state.borrow_mut();
+            s.pending_direct.remove(&(payer, call_ref));
+            if returned == 0 {
+                PayOutcome::Paid(s.record_direct_receipt(Asset::Vara, payer, payee, amount, call_ref, now))
             } else {
-                Ok(reply)
+                // Held for the payer until this call returns it below.
+                s.credit(payer, Asset::Vara, returned);
+                PayOutcome::Bounced { amount: returned }
+            }
+        })
+        .await
+        .unwrap_or(PayOutcome::Pending);
+        self.emit_outcome(None, payer, payee, call_ref, &outcome);
+        let mut reply = CommandReply::new(outcome.clone());
+        if let PayOutcome::Bounced { amount: returned } = outcome {
+            // Return the refund in this reply. A refund below the existential
+            // deposit cannot be sent; it stays claimable with `claim_credits`.
+            if ensure_transferable(returned).is_ok()
+                && self.state.borrow_mut().take_credit(payer, Asset::Vara, returned)
+            {
+                reply = reply.with_value(returned);
             }
         }
+        Ok(reply)
     }
 
     /// Moves `amount` of a registered `token` from the caller straight to
@@ -284,31 +318,24 @@ impl PayService<'_> {
             }
             s.pending_direct.insert((payer, call_ref));
         }
-        let moved = token::transfer_from(token, payer, payee, amount).await;
-
-        // No error may be returned from here on.
-        let mut s = self.state.borrow_mut();
-        s.pending_direct.remove(&(payer, call_ref));
-        // Only a refusal means nothing moved. An unclear answer counts as
-        // delivered, like `pay`, so the `call_ref` stays used and a retry
-        // can never pay twice.
-        if moved != token::Moved::No {
-            let receipt = s.record_direct_receipt(asset, payer, payee, amount, call_ref, now);
-            drop(s);
-            self.emit_event(PayEvents::Paid(receipt.clone())).expect("emit");
-            Ok(PayOutcome::Paid(receipt))
-        } else {
-            drop(s);
-            self.emit_event(PayEvents::Bounced {
-                vault_id: None,
-                agent: payer,
-                payee,
-                amount,
-                call_ref,
-            })
-            .expect("emit");
-            Ok(PayOutcome::Bounced { amount })
-        }
+        let state = for_hook(self.state);
+        let payload = token::transfer_from(payer, payee, amount);
+        let outcome = send_settled(token, payload, None, 0, move |reply| {
+            let mut s = state.borrow_mut();
+            s.pending_direct.remove(&(payer, call_ref));
+            // Only a refusal means nothing moved. An unclear answer counts
+            // as delivered, like `pay`, so the `call_ref` stays used and a
+            // retry can never pay twice.
+            if token::moved(token::TRANSFER_FROM, reply.as_ref()) != token::Moved::No {
+                PayOutcome::Paid(s.record_direct_receipt(asset, payer, payee, amount, call_ref, now))
+            } else {
+                PayOutcome::Bounced { amount }
+            }
+        })
+        .await
+        .unwrap_or(PayOutcome::Pending);
+        self.emit_outcome(None, payer, payee, call_ref, &outcome);
+        Ok(outcome)
     }
 
     /// The retained receipt for `call_ref` on `vault_id`, if any.

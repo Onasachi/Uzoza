@@ -319,6 +319,7 @@ async fn step(w: &mut World, rng: &mut Rng, n: usize) {
             match no_trap(n, "pay", r) {
                 Ok(PayOutcome::Paid(_)) => w.hit("pay.paid"),
                 Ok(PayOutcome::Bounced { .. }) => w.hit("pay.bounced"),
+                Ok(PayOutcome::Pending) => std::panic!("step {n}: pay pending with ample gas"),
                 Err(e) => w.miss("pay", &e),
             }
         }
@@ -341,6 +342,7 @@ async fn step(w: &mut World, rng: &mut Rng, n: usize) {
             match no_trap(n, "pay_direct", r) {
                 Ok(PayOutcome::Paid(_)) => w.hit("pay_direct.paid"),
                 Ok(PayOutcome::Bounced { .. }) => w.hit("pay_direct.bounced"),
+                Ok(PayOutcome::Pending) => std::panic!("step {n}: pay_direct pending with ample gas"),
                 Err(_) => {}
             }
         }

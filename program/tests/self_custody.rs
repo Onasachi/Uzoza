@@ -376,16 +376,59 @@ fn rule_3_value_leaves_only_through_reviewed_paths() {
     };
     let one = |f: &str, n: usize| BTreeMap::from([(f.to_string(), n)]);
 
-    // The only value-carrying outgoing message. The delayed auto-close
-    // message carries no value (its value argument is 0, checked below).
-    assert_eq!(count("send_bytes_with_gas_for_reply"), one("state.rs", 1));
+    // Every outgoing message with a reply goes through `send_settled`,
+    // which settles the books in the reply hook. Its two sends live only
+    // there. The delayed auto-close message carries no value (its value
+    // argument is 0, checked below).
+    assert_eq!(count("send_bytes_with_gas_for_reply("), one("state.rs", 1));
+    assert_eq!(count("send_bytes_for_reply("), one("state.rs", 1));
     assert_eq!(count("send_bytes_with_gas_delayed"), one("tab.rs", 1));
     assert!(
         sources["tab.rs"].contains("AUTO_CLOSE_GAS,\n        0,\n        delay,"),
         "the delayed close must carry zero value"
     );
-    // ...called from pay and pay_direct only.
-    assert_eq!(count("transfer(payee, amount)"), one("pay.rs", 2));
+    assert_eq!(
+        count("send_settled("),
+        BTreeMap::from([
+            ("pay.rs".to_string(), 3),
+            ("tab.rs".to_string(), 1),
+            ("vault.rs".to_string(), 3),
+        ])
+    );
+    // VARA leaves only to the payee: `pay` (zero gas, the payee's own
+    // address) and `pay_direct`.
+    assert_eq!(count("(payee, vec![], Some(0), amount)"), one("pay.rs", 1));
+    assert_eq!(count("send_settled(payee, vec![], Some(0), amount,"), one("pay.rs", 1));
+    // Token messages go only to the vault's or the named registered token,
+    // and move tokens only to their one allowed destination:
+    // `Transfer` of the rail's own tokens to the payee (`pay`), the caller
+    // checked to be the owner (`withdraw_token`, `close_token_vault`), or
+    // the provider claiming its own credits...
+    assert_eq!(
+        count("token::transfer("),
+        BTreeMap::from([
+            ("pay.rs".to_string(), 1),
+            ("tab.rs".to_string(), 1),
+            ("vault.rs".to_string(), 2),
+        ])
+    );
+    assert_eq!(count("token::transfer(payee, amount)"), one("pay.rs", 1));
+    assert_eq!(count("token::transfer(caller, amount)"), one("vault.rs", 2));
+    assert_eq!(count("token::transfer(provider, amount)"), one("tab.rs", 1));
+    // ...and `TransferFrom` of approved tokens: from the caller into the
+    // rail (`deposit_token`), or from the payer to the payee
+    // (`pay_direct_token`).
+    assert_eq!(
+        count("token::transfer_from("),
+        BTreeMap::from([("pay.rs".to_string(), 1), ("vault.rs".to_string(), 1)])
+    );
+    assert_eq!(
+        count("token::transfer_from(caller, Syscall::program_id(), amount)"),
+        one("vault.rs", 1)
+    );
+    assert_eq!(count("token::transfer_from(payer, payee, amount)"), one("pay.rs", 1));
+    // token.rs only builds payloads; it sends nothing itself.
+    assert!(!sources["token.rs"].contains("send_bytes"));
     // Replies carrying value, each to its caller: withdraw and close_vault
     // (owner), draw and close_tab (provider), claim_credits (own credits),
     // and the pay_direct bounce refund (payer's own value).
@@ -397,33 +440,6 @@ fn rule_3_value_leaves_only_through_reviewed_paths() {
             ("vault.rs".to_string(), 2),
         ])
     );
-    // Token movements, each pinned to its only destination:
-    // the single token message (carrying zero VARA)...
-    assert_eq!(count("send_bytes_for_reply("), one("token.rs", 1));
-    assert!(sources["token.rs"].contains("send_bytes_for_reply(token, payload, 0, REPLY_DEPOSIT)"));
-    // ...sent by `transfer` (the rail's own tokens) to the payee in `pay`,
-    // to the caller (checked to be the owner) in `withdraw_token` and
-    // `close_token_vault`, and to the provider claiming its own credits...
-    assert_eq!(count("token::transfer("), BTreeMap::from([
-        ("pay.rs".to_string(), 1),
-        ("tab.rs".to_string(), 1),
-        ("vault.rs".to_string(), 2),
-    ]));
-    assert_eq!(count("token::transfer(t, payee, amount)"), one("pay.rs", 1));
-    assert_eq!(count("token::transfer(token, caller, amount)"), one("vault.rs", 2));
-    assert_eq!(count("token::transfer(token, provider, amount)"), one("tab.rs", 1));
-    // ...and by `transfer_from` (someone's approved tokens): from the
-    // caller into the rail on `deposit_token`, and from the payer to the
-    // payee on `pay_direct_token`.
-    assert_eq!(count("token::transfer_from("), BTreeMap::from([
-        ("pay.rs".to_string(), 1),
-        ("vault.rs".to_string(), 1),
-    ]));
-    assert_eq!(
-        count("token::transfer_from(token, caller, Syscall::program_id(), amount)"),
-        one("vault.rs", 1)
-    );
-    assert_eq!(count("token::transfer_from(token, payer, payee, amount)"), one("pay.rs", 1));
     // No other syscall that moves value or replaces the program.
     for forbidden in [
         "exit(",

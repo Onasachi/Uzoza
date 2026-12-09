@@ -6,7 +6,9 @@
 //! limit: vaults per owner, agents per vault, payees per mandate, and receipts
 //! kept per vault and for direct payments all have hard caps.
 
+use core::any::Any;
 use sails_rs::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     prelude::*,
 };
@@ -440,6 +442,22 @@ impl RailState {
         }
     }
 
+    /// Takes `amount` back out of `who`'s credits in `asset`, if they hold
+    /// that much. Returns whether it did.
+    pub fn take_credit(&mut self, who: ActorId, asset: Asset, amount: u128) -> bool {
+        let key = (who, asset);
+        match self.credits.get_mut(&key) {
+            Some(c) if *c >= amount => {
+                *c -= amount;
+                if *c == 0 {
+                    self.credits.remove(&key);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn open_tab_count(&self, vault_id: VaultId) -> usize {
         self.tabs_by_vault.get(&vault_id).map_or(0, |s| s.len())
     }
@@ -637,50 +655,100 @@ pub fn is_valid_counterparty(who: ActorId) -> bool {
     who != ActorId::zero() && who != Syscall::program_id()
 }
 
-/// Gas reserved, from the caller's gas, for the rail to handle the payee's
-/// reply. Without it the reply cannot wake the waiting payment, which then
-/// only resumes on timeout without knowing what happened. Handling the reply
-/// burns about 0.7-0.85 billion gas (measured in `tests/costs.rs`); this is
-/// about 2.4x that, and the unused part is returned to the caller.
-pub const REPLY_DEPOSIT: u64 = 2_000_000_000;
+/// Gas reserved, from the caller's gas when a message is sent, for the
+/// rail's reply hook. The hook settles the books (see `send_settled`), so it
+/// must always fit: measured use is in `tests/costs.rs`, and the unused part
+/// is returned to the caller.
+pub const REPLY_DEPOSIT: u64 = 3_000_000_000;
 
-/// Value that came back with the reply to a transfer, by the transfer's
-/// message id. Written by the reply hook, read once by the waiting payment.
-static mut RETURNED_VALUE: Option<BTreeMap<MessageId, u128>> = None;
-
-#[allow(static_mut_refs)]
-fn returned_value() -> &'static mut BTreeMap<MessageId, u128> {
-    // SAFETY: Gear programs are single-threaded; no reference outlives a call.
-    unsafe { RETURNED_VALUE.get_or_insert_with(BTreeMap::new) }
+/// The reply to a message the rail sent.
+pub struct Reply {
+    /// The reply code was a success (the destination ran, or accepted the
+    /// value). An error reply means its state is unchanged.
+    pub success: bool,
+    pub payload: Vec<u8>,
+    /// Value that came back with the reply (a bounced VARA transfer).
+    pub value: u128,
 }
 
-/// Sends `amount` to `to` with zero gas, waits for the reply, and returns
-/// how much of it came back to the rail.
+/// The program state, for a reply hook.
+pub fn for_hook(state: &RefCell<RailState>) -> &'static RefCell<RailState> {
+    // SAFETY: the Sails program, and the state inside it, lives in a static
+    // for the program's whole life, and Gear runs one message at a time.
+    unsafe { &*(state as *const RefCell<RailState>) }
+}
+
+/// Results computed by reply hooks, waiting for the call that sent the
+/// message to read them.
+static mut SETTLED: Option<BTreeMap<MessageId, Box<dyn Any>>> = None;
+
+#[allow(static_mut_refs)]
+fn settled() -> &'static mut BTreeMap<MessageId, Box<dyn Any>> {
+    // SAFETY: Gear programs are single-threaded; no reference outlives a call.
+    unsafe { SETTLED.get_or_insert_with(BTreeMap::new) }
+}
+
+/// Sends a message and settles its effect on the books in the **reply
+/// hook**, never in the code after the `await`.
 ///
-/// For a user account Vara delivers the value at once and skips the mailbox,
-/// so nothing comes back. If the destination cannot take it (a program
-/// cannot run on zero gas) the value returns with the error reply. The rail
-/// credits back exactly the value that returned, never more: if the answer
-/// is unclear (no reply before the timeout), nothing is credited back, so
-/// the rail can never owe more than it holds.
-pub async fn transfer(to: ActorId, amount: u128) -> u128 {
+/// The code after an `await` runs on whatever gas the caller's message has
+/// left. If that runs out, Gear reverts only that part, while everything
+/// before the `await` is already committed. Settling there could leave
+/// funds marked in flight or pending forever. The reply hook instead runs
+/// on `REPLY_DEPOSIT`, reserved when the message is sent: if the caller
+/// cannot afford it, the send fails before anything is committed. The hook
+/// also runs if the reply arrives after the caller stopped waiting.
+///
+/// `settle` gets the reply (always `Some`). It must not panic. Returns its
+/// result, or `None` if the reply has not arrived yet; it is settled when
+/// it does.
+///
+/// If sending fails, this panics. `gstd` sends the message first and only
+/// then reserves the reply deposit, so its error does not tell whether the
+/// message (and its value) left. A panic before the first `await` reverts
+/// the whole call, outgoing message included, so either way nothing moved.
+pub async fn send_settled<R: 'static>(
+    destination: ActorId,
+    payload: Vec<u8>,
+    gas_limit: Option<u64>,
+    value: u128,
+    settle: impl FnOnce(Option<Reply>) -> R + 'static,
+) -> Option<R> {
     use sails_rs::gstd::msg;
-    let Ok(reply) = msg::send_bytes_with_gas_for_reply(to, [], 0, amount, REPLY_DEPOSIT) else {
-        // Nothing left the rail.
-        return amount;
+    let sent = match gas_limit {
+        Some(gas) => msg::send_bytes_with_gas_for_reply(destination, payload, gas, value, REPLY_DEPOSIT),
+        None => msg::send_bytes_for_reply(destination, payload, value, REPLY_DEPOSIT),
     };
-    let message_id = reply.waiting_reply_to;
-    let reply = reply
-        .handle_reply(|| {
-            let replied_to = msg::reply_to().expect("called in reply context");
-            returned_value().insert(replied_to, msg::value());
+    // See above: never treat a failed send as "not sent".
+    let future = sent.expect("could not send with a reply deposit: attach more gas");
+    let id = future.waiting_reply_to;
+    let future = future
+        .handle_reply(move || {
+            let reply = Reply {
+                success: msg::reply_code().is_ok_and(|c| c.is_success()),
+                payload: msg::load_bytes().unwrap_or_default(),
+                value: msg::value(),
+            };
+            let result = settle(Some(reply));
+            settled().insert(id, Box::new(result));
         })
         .expect("reply deposit is non-zero");
-    let _ = reply.await;
-    returned_value()
-        .remove(&message_id)
-        .unwrap_or(0)
-        .min(amount)
+    let _ = future.await;
+    settled()
+        .remove(&id)
+        .and_then(|r| r.downcast::<R>().ok())
+        .map(|r| *r)
+}
+
+/// How much of a VARA transfer of `amount` came back. For a user account
+/// Vara delivers the value at once, so nothing comes back; a destination
+/// that cannot take it (a program cannot run on zero gas) returns it with
+/// the error reply. Never credits back more than was sent.
+pub fn vara_returned(amount: u128, reply: Option<&Reply>) -> u128 {
+    match reply {
+        None => amount,
+        Some(r) => r.value.min(amount),
+    }
 }
 
 /// A non-zero value transfer must be at least the existential deposit.

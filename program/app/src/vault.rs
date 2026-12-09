@@ -9,9 +9,10 @@
 //! the owner's own call; tokens are sent to the owner by the token program.
 //!
 //! Token methods wait for the token's reply. Every check happens before the
-//! wait, so errors are only returned while nothing has changed; after the
-//! wait the call reports what happened (`TokenMove`) instead of failing,
-//! because an error then could not undo the first half of the call.
+//! wait, so errors are only returned while nothing has changed. The books
+//! are settled in the reply hook (`send_settled`), on gas reserved when the
+//! message was sent, so they come out right even if the caller runs out of
+//! gas after sending. The call then reports what happened (`TokenMove`).
 
 use crate::{state::*, token};
 use sails_rs::{cell::RefCell, prelude::*};
@@ -62,6 +63,9 @@ pub enum TokenMove {
     /// The token refused (no allowance or balance, or the token is paused).
     /// Nothing moved; `balance` is unchanged.
     Failed { balance: u128 },
+    /// The token has not answered yet. The rail settles the move the moment
+    /// it does; check the vault later.
+    Pending,
 }
 
 /// What `close_token_vault` did.
@@ -75,6 +79,8 @@ pub enum TokenClose {
     Emptied { returned: u128 },
     /// The token refused; the vault is unchanged.
     Failed { balance: u128 },
+    /// The token has not answered yet; the rail settles it when it does.
+    Pending,
 }
 
 pub struct VaultService<'a> {
@@ -238,28 +244,35 @@ impl VaultService<'_> {
             s.vault_mut(vault_id)?.pending_in += amount;
             token
         };
-        let moved = token::transfer_from(token, caller, Syscall::program_id(), amount).await;
-
-        // No error may be returned from here on.
-        let (outcome, event) = {
-            let mut s = self.state.borrow_mut();
-            // A vault with a pending deposit cannot be closed.
-            let vault = s.vaults.get_mut(&vault_id).expect("vault with a pending deposit exists");
-            vault.pending_in -= amount;
+        let state = for_hook(self.state);
+        let payload = token::transfer_from(caller, Syscall::program_id(), amount);
+        let outcome = send_settled(token, payload, None, 0, move |reply| {
+            let moved = token::moved(token::TRANSFER_FROM, reply.as_ref());
+            let mut s = state.borrow_mut();
+            // A vault with a pending deposit cannot be closed, so it exists.
+            let Some(vault) = s.vaults.get_mut(&vault_id) else {
+                return TokenMove::Failed { balance: 0 };
+            };
+            vault.pending_in = vault.pending_in.saturating_sub(amount);
             // Credit only a confirmed deposit, so the rail never owes more
             // than it holds.
             if moved == token::Moved::Yes {
-                vault.balance += amount;
-                let balance = vault.balance;
-                (TokenMove::Done { balance }, VaultEvents::Deposited { vault_id, amount, balance })
+                vault.balance = vault.balance.saturating_add(amount);
+                TokenMove::Done { balance: vault.balance }
             } else {
-                (
-                    TokenMove::Failed { balance: vault.balance },
-                    VaultEvents::TokenTransferFailed { vault_id, amount, deposit: true },
-                )
+                TokenMove::Failed { balance: vault.balance }
             }
+        })
+        .await
+        .unwrap_or(TokenMove::Pending);
+        let event = match outcome {
+            TokenMove::Done { balance } => Some(VaultEvents::Deposited { vault_id, amount, balance }),
+            TokenMove::Failed { .. } => Some(VaultEvents::TokenTransferFailed { vault_id, amount, deposit: true }),
+            TokenMove::Pending => None,
         };
-        self.emit_event(event).expect("emit");
+        if let Some(event) = event {
+            self.emit_event(event).expect("emit");
+        }
         Ok(outcome)
     }
 
@@ -327,9 +340,20 @@ impl VaultService<'_> {
             vault.in_flight += amount;
             token
         };
-        let moved = token::transfer(token, caller, amount).await;
-        let (outcome, event) = self.settle_outgoing(vault_id, caller, amount, moved);
-        self.emit_event(event).expect("emit");
+        let state = for_hook(self.state);
+        let outcome = send_settled(token, token::transfer(caller, amount), None, 0, move |reply| {
+            settle_outgoing(state, vault_id, amount, token::moved(token::TRANSFER, reply.as_ref()))
+        })
+        .await
+        .unwrap_or(TokenMove::Pending);
+        let event = match outcome {
+            TokenMove::Done { balance } => Some(VaultEvents::Withdrawn { vault_id, to: caller, amount, balance }),
+            TokenMove::Failed { .. } => Some(VaultEvents::TokenTransferFailed { vault_id, amount, deposit: false }),
+            TokenMove::Pending => None,
+        };
+        if let Some(event) = event {
+            self.emit_event(event).expect("emit");
+        }
         Ok(outcome)
     }
 
@@ -400,42 +424,45 @@ impl VaultService<'_> {
             vault.in_flight = amount;
             (token, amount)
         };
-        let moved = token::transfer(token, caller, amount).await;
-
-        // No error may be returned from here on.
-        let (outcome, event) = {
-            let mut s = self.state.borrow_mut();
+        let state = for_hook(self.state);
+        let outcome = send_settled(token, token::transfer(caller, amount), None, 0, move |reply| {
+            let moved = token::moved(token::TRANSFER, reply.as_ref());
+            let mut s = state.borrow_mut();
             let open_tabs = s.open_tab_count(vault_id);
-            let vault = s.vaults.get_mut(&vault_id).expect("vault with tokens in flight exists");
-            vault.in_flight -= amount;
+            let Some(vault) = s.vaults.get_mut(&vault_id) else {
+                return TokenClose::Failed { balance: 0 };
+            };
+            vault.in_flight = vault.in_flight.saturating_sub(amount);
             if moved == token::Moved::No {
-                vault.balance += amount;
-                (
-                    TokenClose::Failed { balance: vault.balance },
-                    VaultEvents::TokenTransferFailed { vault_id, amount, deposit: false },
-                )
-            } else {
-                let empty = vault.balance == 0
-                    && vault.reserved == 0
-                    && vault.in_flight == 0
-                    && vault.pending_in == 0
-                    && open_tabs == 0;
-                if empty {
-                    s.remove_vault(vault_id);
-                    (
-                        TokenClose::Closed { returned: amount },
-                        VaultEvents::Closed { vault_id, owner: caller, returned: amount },
-                    )
-                } else {
-                    let balance = vault.balance;
-                    (
-                        TokenClose::Emptied { returned: amount },
-                        VaultEvents::Withdrawn { vault_id, to: caller, amount, balance },
-                    )
-                }
+                vault.balance = vault.balance.saturating_add(amount);
+                return TokenClose::Failed { balance: vault.balance };
             }
+            let empty = vault.balance == 0
+                && vault.reserved == 0
+                && vault.in_flight == 0
+                && vault.pending_in == 0
+                && open_tabs == 0;
+            if empty {
+                s.remove_vault(vault_id);
+                TokenClose::Closed { returned: amount }
+            } else {
+                TokenClose::Emptied { returned: amount }
+            }
+        })
+        .await
+        .unwrap_or(TokenClose::Pending);
+        let event = match outcome {
+            TokenClose::Closed { returned } => Some(VaultEvents::Closed { vault_id, owner: caller, returned }),
+            TokenClose::Emptied { returned } => {
+                let balance = self.state.borrow().vaults.get(&vault_id).map_or(0, |v| v.balance);
+                Some(VaultEvents::Withdrawn { vault_id, to: caller, amount: returned, balance })
+            }
+            TokenClose::Failed { .. } => Some(VaultEvents::TokenTransferFailed { vault_id, amount, deposit: false }),
+            TokenClose::Pending => None,
         };
-        self.emit_event(event).expect("emit");
+        if let Some(event) = event {
+            self.emit_event(event).expect("emit");
+        }
         Ok(outcome)
     }
 
@@ -458,32 +485,21 @@ impl VaultService<'_> {
     }
 }
 
-impl VaultService<'_> {
-    /// Settles a token withdrawal once the token has answered. A refusal is
-    /// credited back; a confirmed or unclear transfer counts as sent, so the
-    /// rail never owes more than it holds.
-    fn settle_outgoing(
-        &self,
-        vault_id: VaultId,
-        owner: ActorId,
-        amount: u128,
-        moved: token::Moved,
-    ) -> (TokenMove, VaultEvents) {
-        let mut s = self.state.borrow_mut();
-        let vault = s.vaults.get_mut(&vault_id).expect("vault with tokens in flight exists");
-        vault.in_flight -= amount;
-        if moved == token::Moved::No {
-            vault.balance += amount;
-            (
-                TokenMove::Failed { balance: vault.balance },
-                VaultEvents::TokenTransferFailed { vault_id, amount, deposit: false },
-            )
-        } else {
-            let balance = vault.balance;
-            (
-                TokenMove::Done { balance },
-                VaultEvents::Withdrawn { vault_id, to: owner, amount, balance },
-            )
-        }
+/// Settles a token withdrawal once the token has answered. Runs in the
+/// reply hook; must not panic. A refusal is credited back; a confirmed or
+/// unclear transfer counts as sent, so the rail never owes more than it
+/// holds.
+fn settle_outgoing(state: &RefCell<RailState>, vault_id: VaultId, amount: u128, moved: token::Moved) -> TokenMove {
+    let mut s = state.borrow_mut();
+    // A vault with tokens in flight cannot be closed, so it exists.
+    let Some(vault) = s.vaults.get_mut(&vault_id) else {
+        return TokenMove::Failed { balance: 0 };
+    };
+    vault.in_flight = vault.in_flight.saturating_sub(amount);
+    if moved == token::Moved::No {
+        vault.balance = vault.balance.saturating_add(amount);
+        TokenMove::Failed { balance: vault.balance }
+    } else {
+        TokenMove::Done { balance: vault.balance }
     }
 }

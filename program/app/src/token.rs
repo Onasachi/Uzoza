@@ -16,20 +16,22 @@
 //!   owes more than it holds (an outgoing transfer counts as sent, an
 //!   incoming one as not received).
 
-use crate::state::REPLY_DEPOSIT;
-use gstd::errors::Error;
-use sails_rs::{gstd::msg, prelude::*};
+use crate::state::Reply;
+use sails_rs::prelude::*;
 
 const SERVICE: &str = "Vft";
+pub const TRANSFER: &str = "Transfer";
+pub const TRANSFER_FROM: &str = "TransferFrom";
 
 /// What a token call did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Moved {
     /// The token confirmed the move.
     Yes,
-    /// The token refused or reported no change: nothing moved.
+    /// The token refused or reported no change, or the message was never
+    /// sent: nothing moved.
     No,
-    /// No clear answer (no reply, or a reply that could not be read).
+    /// A success reply the rail could not read.
     Unknown,
 }
 
@@ -51,33 +53,30 @@ fn read_bool_reply(method: &str, reply: &[u8]) -> Option<bool> {
     input.is_empty().then_some(ok)
 }
 
-async fn call(token: ActorId, method: &str, args: impl Encode) -> Moved {
-    let payload = encode_call(method, args);
-    let Ok(future) = msg::send_bytes_for_reply(token, payload, 0, REPLY_DEPOSIT) else {
-        // The message was never sent.
-        return Moved::No;
-    };
-    match future.await {
-        Ok(reply) => match read_bool_reply(method, &reply) {
+/// `Vft/Transfer`: moves `amount` of the rail's own balance to `to`.
+pub fn transfer(to: ActorId, amount: u128) -> Vec<u8> {
+    encode_call(TRANSFER, (to, U256::from(amount)))
+}
+
+/// `Vft/TransferFrom`: moves `amount` from `from` to `to`, using the
+/// allowance `from` gave the rail with `Vft/Approve`.
+pub fn transfer_from(from: ActorId, to: ActorId, amount: u128) -> Vec<u8> {
+    encode_call(TRANSFER_FROM, (from, to, U256::from(amount)))
+}
+
+/// What the reply to a `method` call says moved.
+pub fn moved(method: &str, reply: Option<&Reply>) -> Moved {
+    match reply {
+        // Never sent.
+        None => Moved::No,
+        // The token ran and refused: its state is unchanged.
+        Some(r) if !r.success => Moved::No,
+        Some(r) => match read_bool_reply(method, &r.payload) {
             Some(true) => Moved::Yes,
             Some(false) => Moved::No,
             None => Moved::Unknown,
         },
-        // The token ran and refused: its state is unchanged.
-        Err(Error::ErrorReply(..)) => Moved::No,
-        Err(_) => Moved::Unknown,
     }
-}
-
-/// Moves `amount` of the rail's own `token` balance to `to`.
-pub async fn transfer(token: ActorId, to: ActorId, amount: u128) -> Moved {
-    call(token, "Transfer", (to, U256::from(amount))).await
-}
-
-/// Moves `amount` of `token` from `from` to `to`, using the allowance
-/// `from` gave the rail with `Vft/Approve`.
-pub async fn transfer_from(token: ActorId, from: ActorId, to: ActorId, amount: u128) -> Moved {
-    call(token, "TransferFrom", (from, to, U256::from(amount))).await
 }
 
 #[cfg(test)]
@@ -87,7 +86,7 @@ mod tests {
     #[test]
     fn encodes_like_sails_v1() {
         let to = ActorId::from([7u8; 32]);
-        let p = encode_call("Transfer", (to, U256::from(5u128)));
+        let p = transfer(to, 5);
         // "Vft" and "Transfer" as SCALE strings: compact length, then bytes.
         assert_eq!(&p[..4], &[3 << 2, b'V', b'f', b't']);
         assert_eq!(p[4], 8 << 2);
@@ -111,5 +110,28 @@ mod tests {
         long.push(0);
         assert_eq!(read_bool_reply("Transfer", &long), None);
         assert_eq!(read_bool_reply("Transfer", &[]), None);
+    }
+}
+
+#[cfg(test)]
+mod moved_tests {
+    use super::*;
+
+    fn reply(success: bool, payload: Vec<u8>) -> Reply {
+        Reply { success, payload, value: 0 }
+    }
+
+    #[test]
+    fn classifies_replies() {
+        let ok = ("Vft", "Transfer", true).encode();
+        let no = ("Vft", "Transfer", false).encode();
+        assert_eq!(moved(TRANSFER, None), Moved::No);
+        assert_eq!(moved(TRANSFER, Some(&reply(false, ok.clone()))), Moved::No);
+        assert_eq!(moved(TRANSFER, Some(&reply(true, ok))), Moved::Yes);
+        assert_eq!(moved(TRANSFER, Some(&reply(true, no))), Moved::No);
+        assert_eq!(moved(TRANSFER, Some(&reply(true, vec![1, 2]))), Moved::Unknown);
+        let from_ok = ("Vft", "TransferFrom", true).encode();
+        assert_eq!(moved(TRANSFER, Some(&reply(true, from_ok.clone()))), Moved::Unknown);
+        assert_eq!(moved(TRANSFER_FROM, Some(&reply(true, from_ok))), Moved::Yes);
     }
 }

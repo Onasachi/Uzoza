@@ -203,6 +203,8 @@ pub mod vault {
         Emptied { returned: u128 },
         /// The token refused; the vault is unchanged.
         Failed { balance: u128 },
+        /// The token has not answered yet; the rail settles it when it does.
+        Pending,
     }
     /// What a token deposit or withdrawal did.
     #[sails_rs::sails_type(crate = sails_rs)]
@@ -213,6 +215,9 @@ pub mod vault {
         /// The token refused (no allowance or balance, or the token is paused).
         /// Nothing moved; `balance` is unchanged.
         Failed { balance: u128 },
+        /// The token has not answered yet. The rail settles the move the moment
+        /// it does; check the vault later.
+        Pending,
     }
     /// One owner's pot of a single asset.
     #[sails_rs::sails_type(crate = sails_rs)]
@@ -311,7 +316,7 @@ pub mod vault {
 
     impl sails_rs::client::Identifiable for VaultImpl {
         const INTERFACE_ID: sails_rs::InterfaceId =
-            sails_rs::InterfaceId::from_bytes_8([224, 26, 72, 74, 59, 221, 99, 181]);
+            sails_rs::InterfaceId::from_bytes_8([98, 166, 215, 40, 208, 62, 76, 134]);
     }
 
     impl<E: sails_rs::client::GearEnv> Vault for sails_rs::client::Service<VaultImpl, E> {
@@ -806,6 +811,10 @@ pub mod pay {
         /// vault and the mandate budget. `pay_direct`: the amount is back with
         /// the payer, in the reply. The `call_ref` can be used again.
         Bounced { amount: u128 },
+        /// The reply has not arrived yet. The rail settles the payment the
+        /// moment it does; check `receipt_for` / `direct_receipt_for` later. The
+        /// `call_ref` stays used until then.
+        Pending,
     }
     /// Business errors returned to callers. A call that returns one of these
     /// makes no state change and moves no value.
@@ -945,8 +954,11 @@ pub mod pay {
         /// holding a mandate on the vault.
         ///
         /// Errors are returned before any value moves. Once sent, the call
-        /// returns `Paid` with the receipt, or `Bounced` if the payee did not
-        /// accept the value, in which case everything is credited back.
+        /// returns `Paid` with the receipt, or `Bounced` if the payee (or the
+        /// token) did not accept it, in which case everything is credited back.
+        /// The books are settled in the reply hook, so they are right even if
+        /// this call runs out of gas after sending; `Pending` means the reply
+        /// has not arrived yet and is settled the moment it does.
         fn pay(
             &mut self,
             vault_id: u64,
@@ -956,7 +968,8 @@ pub mod pay {
         ) -> sails_rs::client::PendingCall<io::Pay, Self::Env>;
         /// Forwards the attached VARA to `payee` and records a receipt. No vault
         /// needed: this is how agent programs pay with a single message. If the
-        /// payee does not accept the value it is returned in the reply.
+        /// payee does not accept the value it is returned in the reply; if this
+        /// call cannot finish, it waits in the payer's credits (`claim_credits`).
         fn pay_direct(
             &mut self,
             payee: ActorId,
@@ -994,7 +1007,7 @@ pub mod pay {
 
     impl sails_rs::client::Identifiable for PayImpl {
         const INTERFACE_ID: sails_rs::InterfaceId =
-            sails_rs::InterfaceId::from_bytes_8([232, 89, 73, 148, 206, 146, 208, 189]);
+            sails_rs::InterfaceId::from_bytes_8([126, 184, 199, 171, 56, 8, 153, 98]);
     }
 
     impl<E: sails_rs::client::GearEnv> Pay for sails_rs::client::Service<PayImpl, E> {
@@ -1127,6 +1140,8 @@ pub mod tab {
         Claimed { amount: u128 },
         /// The token refused; the credits are still the provider's to claim.
         Failed { amount: u128 },
+        /// The token has not answered yet; the rail settles it when it does.
+        Pending,
     }
     /// The result of one draw.
     #[sails_rs::sails_type(crate = sails_rs)]
@@ -1394,7 +1409,7 @@ pub mod tab {
 
     impl sails_rs::client::Identifiable for TabImpl {
         const INTERFACE_ID: sails_rs::InterfaceId =
-            sails_rs::InterfaceId::from_bytes_8([147, 104, 72, 86, 254, 41, 20, 191]);
+            sails_rs::InterfaceId::from_bytes_8([254, 23, 235, 164, 187, 56, 115, 252]);
     }
 
     impl<E: sails_rs::client::GearEnv> Tab for sails_rs::client::Service<TabImpl, E> {

@@ -1,7 +1,7 @@
 
 !@sails: 2.0.0
 
-service Vault@0xe01a484a3bdd63b5 {
+service Vault@0x62a6d728d03e4c86 {
     events {
         Closed {
             vault_id: u64,
@@ -200,6 +200,8 @@ service Vault@0xe01a484a3bdd63b5 {
             Failed {
                 balance: u128,
             },
+            /// The token has not answered yet; the rail settles it when it does.
+            Pending,
         }
         /// What a token deposit or withdrawal did.
         enum TokenMove {
@@ -212,6 +214,9 @@ service Vault@0xe01a484a3bdd63b5 {
             Failed {
                 balance: u128,
             },
+            /// The token has not answered yet. The rail settles the move the moment
+            /// it does; check the vault later.
+            Pending,
         }
         /// One owner's pot of a single asset.
         struct VaultInfo {
@@ -430,7 +435,7 @@ service Mandate@0xcaec331f5858741b {
     }
 }
 
-service Pay@0xe8594994ce92d0bd {
+service Pay@0x7eb8c7ab38089962 {
     events {
         /// The payee did not accept a payment and it was credited back.
         Bounced {
@@ -451,12 +456,16 @@ service Pay@0xe8594994ce92d0bd {
         /// holding a mandate on the vault.
         /// 
         /// Errors are returned before any value moves. Once sent, the call
-        /// returns `Paid` with the receipt, or `Bounced` if the payee did not
-        /// accept the value, in which case everything is credited back.
+        /// returns `Paid` with the receipt, or `Bounced` if the payee (or the
+        /// token) did not accept it, in which case everything is credited back.
+        /// The books are settled in the reply hook, so they are right even if
+        /// this call runs out of gas after sending; `Pending` means the reply
+        /// has not arrived yet and is settled the moment it does.
         Pay(vault_id: u64, payee: ActorId, amount: u128, call_ref: H256) -> PayOutcome throws RailError;
         /// Forwards the attached VARA to `payee` and records a receipt. No vault
         /// needed: this is how agent programs pay with a single message. If the
-        /// payee does not accept the value it is returned in the reply.
+        /// payee does not accept the value it is returned in the reply; if this
+        /// call cannot finish, it waits in the payer's credits (`claim_credits`).
         PayDirect(payee: ActorId, call_ref: H256) -> PayOutcome throws RailError;
         /// Moves `amount` of a registered `token` from the caller straight to
         /// `payee` and records a receipt. No vault needed. The caller first
@@ -492,6 +501,10 @@ service Pay@0xe8594994ce92d0bd {
             Bounced {
                 amount: u128,
             },
+            /// The reply has not arrived yet. The rail settles the payment the
+            /// moment it does; check `receipt_for` / `direct_receipt_for` later. The
+            /// `call_ref` stays used until then.
+            Pending,
         }
         /// Business errors returned to callers. A call that returns one of these
         /// makes no state change and moves no value.
@@ -615,7 +628,7 @@ service Pay@0xe8594994ce92d0bd {
     }
 }
 
-service Tab@0x93684856fe2914bf {
+service Tab@0xfe17eba4bb3873fc {
     events {
         Closed(TabSettlement),
         CreditsClaimed {
@@ -709,6 +722,8 @@ service Tab@0x93684856fe2914bf {
             Failed {
                 amount: u128,
             },
+            /// The token has not answered yet; the rail settles it when it does.
+            Pending,
         }
         /// The result of one draw.
         struct DrawOutcome {
@@ -1097,10 +1112,10 @@ program UzozaRailClient {
         New(vault_cap: u128, tokens: [TokenInfo]);
     }
     services {
-        Vault@0xe01a484a3bdd63b5,
+        Vault@0x62a6d728d03e4c86,
         Mandate@0xcaec331f5858741b,
-        Pay@0xe8594994ce92d0bd,
-        Tab@0x93684856fe2914bf,
+        Pay@0x7eb8c7ab38089962,
+        Tab@0xfe17eba4bb3873fc,
         Admin@0xd6338ddd19c18d7f,
     }
     types {

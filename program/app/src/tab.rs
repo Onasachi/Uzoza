@@ -106,6 +106,8 @@ pub enum ClaimOutcome {
     Claimed { amount: u128 },
     /// The token refused; the credits are still the provider's to claim.
     Failed { amount: u128 },
+    /// The token has not answered yet; the rail settles it when it does.
+    Pending,
 }
 
 /// The result of one draw.
@@ -390,22 +392,27 @@ impl TabService<'_> {
             }
             amount
         };
-        let moved = token::transfer(token, provider, amount).await;
-
-        // No error may be returned from here on.
-        let (outcome, event) = if moved == token::Moved::No {
-            self.state.borrow_mut().credit(provider, asset, amount);
-            (
-                ClaimOutcome::Failed { amount },
-                TabEvents::CreditsClaimFailed { provider, asset, amount },
-            )
-        } else {
-            (
-                ClaimOutcome::Claimed { amount },
-                TabEvents::CreditsClaimed { provider, asset, amount },
-            )
+        let state = for_hook(self.state);
+        let outcome = send_settled(token, token::transfer(provider, amount), None, 0, move |reply| {
+            // A refusal moved nothing: the credits go back. A confirmed or
+            // unclear transfer counts as paid.
+            if token::moved(token::TRANSFER, reply.as_ref()) == token::Moved::No {
+                state.borrow_mut().credit(provider, asset, amount);
+                ClaimOutcome::Failed { amount }
+            } else {
+                ClaimOutcome::Claimed { amount }
+            }
+        })
+        .await
+        .unwrap_or(ClaimOutcome::Pending);
+        let event = match outcome {
+            ClaimOutcome::Claimed { amount } => Some(TabEvents::CreditsClaimed { provider, asset, amount }),
+            ClaimOutcome::Failed { amount } => Some(TabEvents::CreditsClaimFailed { provider, asset, amount }),
+            ClaimOutcome::Pending => None,
         };
-        self.emit_event(event).expect("emit");
+        if let Some(event) = event {
+            self.emit_event(event).expect("emit");
+        }
         Ok(outcome)
     }
 

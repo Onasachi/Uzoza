@@ -41,7 +41,7 @@ Each payment is therefore debited, sent, and then waits for the reply:
   `call_ref` is reserved. The vault can't be closed until the payment settles.
 
 The rail needs gas to handle the reply, so each payment reserves
-`REPLY_DEPOSIT` (5,000,000,000 gas) from the caller's gas. Found in testing:
+`REPLY_DEPOSIT` (now 3,000,000,000 gas; see "Settle in the reply hook") from the caller's gas. Found in testing:
 with no reply deposit, the reply can't wake the waiting payment. It then resumes
 only on timeout, about 100 blocks later. An early version treated that timeout
 as a bounce and credited the vault back, while the payee had already been paid.
@@ -161,7 +161,7 @@ balance (or voucher) to cover these reservations:
 
 | Reservation | Gas | VARA | Measured use |
 | --- | --- | --- | --- |
-| `REPLY_DEPOSIT` | 2 billion | 0.2 | 0.7–0.85 billion |
+| `REPLY_DEPOSIT` | 3 billion | 0.3 | about 0.94 billion (the reply hook now settles the books) |
 | `AUTO_CLOSE_GAS` | 3 billion | 0.3 | about 1.44 billion |
 
 Both were cut from 5 and 10 billion. Waiting for a delayed close costs almost
@@ -228,14 +228,59 @@ SCALE, with the reply echoing the two names before the `bool` result
 (`app/src/token.rs`). Verified against live WUSDT (read-only queries) and
 against the fixture in gtest.
 
-### No error after an await
+### Settle in the reply hook, never after the await
 
-A token move is a message to another program, so the rail waits for the
-reply. In Gear, state written before an `await` is already committed, so an
-error returned after it would undo only the second half. Every token method
-therefore runs all its checks first and then reports an outcome instead of
-failing: `TokenMove::{Done, Failed}`, `TokenClose::{Closed, Emptied, Failed}`,
-`PayOutcome::{Paid, Bounced}`, `ClaimOutcome::{Claimed, Failed}`.
+A token move (and a VARA `pay`) is a message the rail sends and then waits
+on. In Gear, state written before an `await` is committed when the program
+waits, and the code after the `await` runs on whatever gas the caller's
+message has left. If that code fails, by an error or by running out of gas,
+Gear reverts only that part.
+
+**Finding (independent review, 2026-12-09, confirmed and fixed before any
+deploy).** The first version settled the books after the `await`. With the
+caller's gas just too low, that code ran out of gas:
+
+- `in_flight` or `pending_in` stayed set for good, so the vault could never
+  be closed;
+- a deposit that reached the rail was never credited.
+
+Any agent key could trigger the first on purpose. VARA `pay` had the same
+flaw since its first version.
+
+**Fix.** `send_settled` (`app/src/state.rs`) sends the message and does all
+the bookkeeping in the **reply hook**. The hook runs on `REPLY_DEPOSIT` (3
+billion gas), reserved when the message is sent; settling a payment there
+uses about 0.94 billion. It also runs if the reply arrives after the caller
+stopped waiting. The code after the `await` only reads the hook's result and
+emits the event. If it runs out of gas, only the event is lost. If the reply
+has not arrived yet, the call returns `Pending`, and the hook settles it when
+the reply comes.
+
+**Second finding, from testing the fix.** `gstd` sends the message first and
+only then reserves the reply deposit. If the deposit fails for lack of gas,
+it returns an error even though the message, and its value, already left.
+Treating that error as "not sent" credited back VARA the payee had received.
+`send_settled` now panics on any send error instead. A panic before the first
+`await` reverts the whole call, outgoing message included.
+
+**Test.** `tests/gas_starvation.rs` sweeps every money-moving call over gas
+limits falling 10% a step:
+
+- VARA and token `pay`, `deposit_token`, `withdraw_token`,
+  `close_token_vault`, `claim_token_credits`, `pay_direct` (bouncing) and
+  `pay_direct_token`;
+- after each attempt it checks that nothing is in flight or pending, that
+  both debts equal what is held, and that payees hold exactly what the
+  receipts say.
+
+All six sweeps fail on the code before the fix and pass after it.
+
+Outcomes: `TokenMove::{Done, Failed, Pending}`,
+`TokenClose::{Closed, Emptied, Failed, Pending}`,
+`PayOutcome::{Paid, Bounced, Pending}`,
+`ClaimOutcome::{Claimed, Failed, Pending}`. A bounced `pay_direct` refund is
+booked as the payer's VARA credit in the hook and paid out in the reply. If
+the call cannot finish, the payer claims it with `claim_credits`.
 
 | Token answer | Outgoing (pay, withdraw, close, claim) | Incoming (`deposit_token`) |
 | --- | --- | --- |
@@ -243,9 +288,12 @@ failing: `TokenMove::{Done, Failed}`, `TokenClose::{Closed, Emptied, Failed}`,
 | Error reply, or `false` | Credited back; nothing moved | Not credited |
 | Unclear (no readable reply) | Counted as sent | Not credited |
 
-Unclear answers are resolved so the rail can only ever hold more than it
-owes, never less. `pay_direct_token` also counts an unclear answer as
-delivered, so the `call_ref` stays used and a retry cannot pay twice.
+Unclear answers (a success reply the rail cannot read) are resolved so the
+rail can only ever hold more than it owes, never less. Such a surplus has no
+owner and no recovery path; by design there is no sweep method.
+`pay_direct_token` also counts an unclear answer as delivered, so the
+`call_ref` stays used and a retry cannot pay twice. A late reply is no
+longer "unclear": the hook settles it whenever it comes.
 
 ### Flows
 
