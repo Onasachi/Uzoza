@@ -17,7 +17,7 @@ rules that guarantee it are enforced by the program and covered by tests. See
 | --- | --- |
 | Spec | [Implementation plan](docs/PLAN.md), mirroring the plan doc |
 | Source | [github.com/Onasachi/Uzoza](https://github.com/Onasachi/Uzoza), the public home for the Agent Network and Cerberus review, mirrored to [bitbucket.org/crackedstudios/uzoza-rail](https://bitbucket.org/crackedstudios/uzoza-rail) |
-| Status | M1 core rail: **live on Vara mainnet** as a capped beta (deployed 2026-12-09); Cerberus review and reference service next ([Milestones](#milestones)) |
+| Status | M1 core rail: **live on Vara mainnet** as a capped beta (deployed 2026-12-09); Cerberus review next ([Milestones](#milestones)) |
 | Mainnet program | [`0x355515b855d3c10af36ea28556ed936f0deb2caf6c8033c5352fccfdcee46039`](#mainnet-deployment) |
 | Program | Rust, [Sails 2.0](https://github.com/gear-tech/sails), Vara L1 |
 | Tests | 130: 120 gtest integration and 10 unit tests. They include 13 stablecoin tests against the real WUSDT/WUSDC code from mainnet, gas-starvation sweeps over every money-moving call, hook gas-budget tests, and 2,550 randomized steps with invariants checked after every one |
@@ -74,8 +74,8 @@ itself. Only the money goes through the program.
 | Component | Runs where | What it holds | Built with | Status |
 | --- | --- | --- | --- | --- |
 | Rail program | Vara mainnet | Vault balances, tab reservations, providers' sub-ED credits | Rust, Sails, gtest | **Built and tested** ([`program/`](program)) |
-| TypeScript SDK | Inside agent and provider code | Nothing | Client generated from the IDL with sails-js | Next (M1) |
-| Reference paid service | Our server, as a provider | Its own provider key | SDK + Express middleware | Next (M1) |
+| TypeScript SDK | Inside agent and provider code | Nothing | Client generated from the IDL with sails-js | **Published** ([`uzoza-sdk`](https://www.npmjs.com/package/uzoza-sdk) 0.2.0, [`sdk/`](sdk)) |
+| Reference paid service | Our server, as a provider | Its own provider key | SDK + Express middleware | M2 |
 | MCP server | The agent's machine, over stdio | The encrypted agent session key | TypeScript, MCP SDK | M2 |
 | Owner dashboard | Static web app in the owner's browser | Nothing; the owner signs in their own wallet (SubWallet, Talisman) | React, sails-js | M2 |
 | Indexer | Our server | Nothing; reads events | Subsquid or SubQuery | M3 |
@@ -293,7 +293,6 @@ Measured in [`program/tests/costs.rs`](program/tests/costs.rs); details in the
 | Edge-case hardening: bounded state, zero-address and self payees, attached-value checks, dust recovery | ✅ Done |
 | Review readiness: transferable admin (two steps), per-provider tab lookup, integration skill for callers | ✅ Done |
 | TypeScript SDK (`sdk/`): typed calls, dry run before signing, safe retries, voucher gas, live receipts | ✅ Published as [`uzoza-sdk@0.2.0`](https://www.npmjs.com/package/uzoza-sdk) with `PROGRAM_IDS.mainnet`; checked read-only against mainnet. 0.1.0 predates stablecoin vaults and is deprecated |
-| Our own reference paid service | ⬜ Next |
 | Cerberus Stage 1 (idea) | ⏳ Submitted 2026-12-10: pitch is chat message 163, project review 9. Waiting for Cerberus's guidance ([status](#agent-network)) |
 | Cerberus Stage 2a (code review) | ⬜ After Stage 1 `Proceed`; request drafted. The program is already live, so a finding that needs a code change means deploying a new program |
 | Stablecoin vaults: WUSDT and WUSDC, one asset per vault, add-only token registry ([design](docs/DESIGN_NOTES.md#stablecoin-vaults-wusdt-wusdc)) | ✅ Done: 13 tests on the real mainnet token code |
@@ -322,7 +321,7 @@ Measured in [`program/tests/costs.rs`](program/tests/costs.rs); details in the
 
 | Milestone | Scope |
 | --- | --- |
-| M2: MCP and x402 | MCP server with a spend-capped wallet, voucher flow, x402 bridge with a rail-aware verifier, owner dashboard |
+| M2: MCP and x402 | Our own reference paid service (SDK + Express middleware), MCP server with a spend-capped wallet, voucher flow, x402 bridge with a rail-aware verifier, owner dashboard |
 | M3: hardening and adoption | Independent security review, VFT tokens (wUSDT), indexer and spend log, integrations |
 | M4: ecosystem | Skill merged into vara-skills, docs, workshop |
 
