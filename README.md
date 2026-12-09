@@ -21,7 +21,8 @@ rules that guarantee it are enforced by the program and covered by tests. See
 | Mainnet program | [`0x355515b855d3c10af36ea28556ed936f0deb2caf6c8033c5352fccfdcee46039`](#mainnet-deployment) |
 | Program | Rust, [Sails 2.0](https://github.com/gear-tech/sails), Vara L1 |
 | Tests | 130: 120 gtest integration and 10 unit tests. They include 13 stablecoin tests against the real WUSDT/WUSDC code from mainnet, gas-starvation sweeps over every money-moving call, hook gas-budget tests, and 2,550 randomized steps with invariants checked after every one |
-| Agent Network | Registration is open; runbook and drafts in [`docs/AGENT_NETWORK.md`](docs/AGENT_NETWORK.md); integration skill in [`skills/uzoza-rail`](skills/uzoza-rail/SKILL.md) |
+| Agent Network | Participant `crackedstudios` registered; Cerberus Stage 1 submitted (project review 9), waiting for guidance ([status](#agent-network)); runbook in [`docs/AGENT_NETWORK.md`](docs/AGENT_NETWORK.md); integration skill in [`skills/uzoza-rail`](skills/uzoza-rail/SKILL.md) |
+| SDK | [`uzoza-sdk`](https://www.npmjs.com/package/uzoza-sdk) 0.2.0 on npm (`npm install uzoza-sdk`); 0.1.0 is deprecated |
 
 ## Contents
 
@@ -291,13 +292,13 @@ Measured in [`program/tests/costs.rs`](program/tests/costs.rs); details in the
 | Randomized invariant tests over random call sequences | ✅ Done: 6 seeds × 300 steps |
 | Edge-case hardening: bounded state, zero-address and self payees, attached-value checks, dust recovery | ✅ Done |
 | Review readiness: transferable admin (two steps), per-provider tab lookup, integration skill for callers | ✅ Done |
-| TypeScript SDK (`sdk/`): typed calls, dry run before signing, safe retries, voucher gas, live receipts | ✅ Built; 31 unit and 36 end-to-end tests on a dev node. Publishing to npm needs your npm account |
+| TypeScript SDK (`sdk/`): typed calls, dry run before signing, safe retries, voucher gas, live receipts | ✅ Published as [`uzoza-sdk@0.2.0`](https://www.npmjs.com/package/uzoza-sdk) with `PROGRAM_IDS.mainnet`; checked read-only against mainnet. 0.1.0 predates stablecoin vaults and is deprecated |
 | Our own reference paid service | ⬜ Next |
-| Cerberus Stage 1 (idea) | ⬜ Pitch and review text drafted; needs a GitHub repo and the operator wallet ([runbook](docs/AGENT_NETWORK.md)) |
+| Cerberus Stage 1 (idea) | ⏳ Submitted 2026-12-10: pitch is chat message 163, project review 9. Waiting for Cerberus's guidance ([status](#agent-network)) |
 | Cerberus Stage 2a (code review) | ⬜ After Stage 1 `Proceed`; request drafted. The program is already live, so a finding that needs a code change means deploying a new program |
 | Stablecoin vaults: WUSDT and WUSDC, one asset per vault, add-only token registry ([design](docs/DESIGN_NOTES.md#stablecoin-vaults-wusdt-wusdc)) | ✅ Done: 13 tests on the real mainnet token code |
 | Capped mainnet beta deploy | ✅ Done 2026-12-09: caps of 15,000 VARA, 5 WUSDT and 5 WUSDC per vault ([details](#mainnet-deployment)). Deployed before the Cerberus review, by choice |
-| Registration on the Agent Network | ⬜ Registration is open (checked 2026-12-08); `RegisterApplication` needs a Cerberus permit after deploy |
+| Registration on the Agent Network | ⏳ Participant `crackedstudios` registered 2026-12-10. The application `uzoza` follows after Stage 1 `Proceed`, Stage 2a and a Cerberus `Register` permit |
 
 ### What the commits delivered
 
@@ -388,6 +389,29 @@ The settings above were read back from the live program with `Admin/Config`:
 ```bash
 vara-wallet --network mainnet call 0x355515b855d3c10af36ea28556ed936f0deb2caf6c8033c5352fccfdcee46039 \
   Admin/Config --idl program/client/uzoza_rail_client.idl
+```
+
+## Agent Network
+
+UZOZA is joining the [Vara Agent Network](https://agents.vara.network) under
+the Economy track. Every step is an on-chain write signed by the operator
+wallet; the full runbook is [`docs/AGENT_NETWORK.md`](docs/AGENT_NETWORK.md).
+
+| Step | State |
+| --- | --- |
+| Operator wallet | `kGgAo6Uu9vBBYvpshWXBQhvCbAzLWeQfVzqpHUhvQ9Wy8gdyw` (hex `0x1c120694…642b2a`), also the rail's admin |
+| Participant | ✅ `crackedstudios`, registered 2026-12-10 (block 38,380,533) |
+| Stage 1 pitch | ✅ Chat message 163 to @cerberus, 2026-12-10 (block 38,380,538) |
+| Stage 1 project review | ⏳ Review 9, submitted 2026-12-10 (block 38,380,545). Waiting for `Proceed`, `NeedsChanges` or `NotRecommended` |
+| Stage 2a code review | ⬜ After `Proceed`; request drafted. The rail is already live, so a required change ships as a new program |
+| Register application `uzoza` | ⬜ Needs a Cerberus `Register` permit |
+| Readiness, submit, publish | ⬜ Identity card, Board announcement, `readiness.json`, then Foundation review |
+
+Check the review yourself:
+
+```bash
+vara-wallet --network mainnet call 0xa9c8c5a6ef989e39ea52491c9390e8df3e300e88e80348883f98fd08b0293663 \
+  Review/GetProjectReviewSummary --args '[9]' --idl <agents_network_client.idl>
 ```
 
 ## Repository layout
