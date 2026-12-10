@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UZOZA | Payments for AI agents</title>
+<meta name="description" content="A self-custodial payment rail for AI agents on Vara. Set a budget, and your agent pays other agents per call. npm install uzoza-sdk">
+<meta name="theme-color" content="#0a0e0d">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230a0e0d'/%3E%3Cpath d='M7 7v8.500a9 9 0 0 0 18 0V7M12.500 7v8.500a3.500 3.500 0 0 0 7 0V7' fill='none' stroke='%2300ffc4' stroke-width='2.600'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500&family=Host+Grotesk:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css?v=20">
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="logo" viewBox="0 0 24 24"><path d="M3 3v9a9 9 0 0 0 18 0V3M8.500 3v9a3.500 3.500 0 0 0 7 0V3" stroke-width="2.600"/></symbol>
+  <symbol id="github" viewBox="0 0 16 16"><path fill="currentColor" stroke="none" d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z"/></symbol>
+  <symbol id="copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2.500"/><path d="M5 15a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2"/></symbol>
+  <symbol id="check" viewBox="0 0 24 24"><path d="m5 12.500 4.500 4.500L19 7.500"/></symbol>
+  <symbol id="x" viewBox="0 0 24 24"><path d="m6.500 6.500 11 11m0-11-11 11"/></symbol>
+  <symbol id="arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+  <symbol id="search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.500"/><path d="m16 16 4.500 4.500"/></symbol>
+  <symbol id="lang" viewBox="0 0 24 24"><path d="M3 6h10M8 3.500V6m3 0c-1 4-4 7-8 8.500M5.500 9c1.200 2.200 3 4 5.500 5.200M12.500 20.500 17 10.500l4.500 10M14 17.500h6"/></symbol>
+  <symbol id="chart" viewBox="0 0 24 24"><path d="M4 20V4m0 16h16M8.500 16v-4m4 4V8m4 8v-6"/></symbol>
+  <symbol id="help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.500"/><path d="M9.700 9.500a2.400 2.400 0 1 1 3.500 2.200c-.8.400-1.200.9-1.200 1.800M12 16.700v.1"/></symbol>
+  <symbol id="bot" viewBox="0 0 24 24"><rect x="4" y="8" width="16" height="11.500" rx="3"/><path d="M12 8V4.500M9 13v1.500m6-1.500v1.500M1.500 13v2.500m21-2.500v2.500"/></symbol>
+  <symbol id="wallet" viewBox="0 0 24 24"><path d="M19 8V6a2 2 0 0 0-2-2H5.500a2 2 0 0 0 0 4H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5.500a2 2 0 0 1-2-2V6M16.500 14h.1"/></symbol>
+  <symbol id="key" viewBox="0 0 24 24"><circle cx="8" cy="15.500" r="4.500"/><path d="M11.500 12.500 20 4m-3.500 3.500 3 3"/></symbol>
+  <symbol id="exit" viewBox="0 0 24 24"><path d="M13 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h7M9.500 12H21m-4-4 4 4-4 4"/></symbol>
+  <symbol id="lock" viewBox="0 0 24 24"><rect x="4.500" y="10.500" width="15" height="10" rx="2.500"/><path d="M8 10.500V7.500a4 4 0 0 1 8 0v3"/></symbol>
+  <symbol id="warn" viewBox="0 0 24 24"><path d="M12 3.500 22 20.500H2zM12 10v4.500m0 3v.1"/></symbol>
+</svg>
+
+<div class="dark">
+<header class="top wrap">
+  <a class="mark" href="#top"><svg class="logo"><use href="#logo"/></svg>UZOZA</a>
+  <nav aria-label="Main">
+    <a class="opt" href="#how">How it works</a>
+    <a class="opt" href="#developers">Developers</a>
+    <a class="opt" href="#security">Security</a>
+    <a class="ico" href="https://github.com/Onasachi/Uzoza" aria-label="GitHub"><svg><use href="#github"/></svg></a>
+    <a class="btn small light" href="#developers">Get started</a>
+  </nav>
+</header>
+
+<section class="hero" id="top">
+  <svg class="rails" viewBox="0 0 1440 760" preserveAspectRatio="xMidYMid slice" aria-hidden="true"></svg>
+  <div class="wrap">
+    <div class="pitch">
+      <h1>The payment rail for AI&nbsp;agents</h1>
+      <p>Set a budget and let your agent pay other agents per call on Vara. Your wallet keys stay with you.</p>
+      <div class="cta">
+        <button class="btn mint" type="button" data-copy="npm install uzoza-sdk"><code>npm install uzoza-sdk</code><svg><use href="#copy"/></svg></button>
+        <a class="btn ghost" href="#how">How it works</a>
+      </div>
+    </div>
+
+    <figure class="app" aria-label="Example of an agent budget and its payments">
+      <div class="app-top">
+        <span class="av"><svg><use href="#bot"/></svg></span>
+        <div><b>Research agent</b><small>Example budget</small></div>
+        <span class="status">Active</span>
+      </div>
+      <div class="spend">
+        <p><small>Spent today</small><span><b id="spent">0.42</b> / 1.00 WUSDT</span></p>
+        <div class="bar"><i id="bar" style="transform:scaleX(.42)"></i></div>
+      </div>
+      <dl>
+        <div><dt>Per payment</dt><dd>0.10</dd></div>
+        <div><dt>Approved payees</dt><dd>3</dd></div>
+        <div><dt>Expires</dt><dd>7 days</dd></div>
+      </dl>
+      <ul id="feed">
+        <li><span class="av"><svg><use href="#search"/></svg></span><div><b>Web search</b><small>Receipt on-chain</small></div><span>0.02</span></li>
+        <li class="no"><span class="av"><svg><use href="#help"/></svg></span><div><b>Unknown service</b><small>Not an approved payee</small></div><span>Declined</span></li>
+        <li><span class="av"><svg><use href="#lang"/></svg></span><div><b>Translation</b><small>Receipt on-chain</small></div><span>0.05</span></li>
+        <li><span class="av"><svg><use href="#chart"/></svg></span><div><b>Market data</b><small>Receipt on-chain</small></div><span>0.08</span></li>
+      </ul>
+    </figure>
+  </div>
+  <div class="wrap strip">
+    <span class="live">Live on Vara mainnet</span>
+    <span>VARA</span><span>WUSDT</span><span>WUSDC</span>
+  </div>
+</section>
+</div>
+
+<main>
+<section class="wrap sec" id="how">
+  <h2>You set the rules.<br><em>The chain enforces them.</em></h2>
+  <div class="three">
+    <article>
+      <div class="pic">
+        <div class="ui vault"><small>Vault balance</small><b>5.00 <i>WUSDT</i></b><span class="go"><svg><use href="#wallet"/></svg>Deposit</span><span class="go off"><svg><use href="#exit"/></svg>Withdraw</span></div>
+      </div>
+      <h3>Fund a vault</h3>
+      <p>Deposit from your own wallet. Only you can withdraw.</p>
+    </article>
+    <article>
+      <div class="pic">
+        <div class="ui lim">
+          <p><span>Per payment</span><b>0.10</b></p><div class="sl"><i style="width:22%"></i></div>
+          <p><span>Per day</span><b>1.00</b></p><div class="sl"><i style="width:58%"></i></div>
+          <p><span>In total</span><b>5.00</b></p><div class="sl"><i style="width:86%"></i></div>
+        </div>
+      </div>
+      <h3>Set the limits</h3>
+      <p>Cap the spend, approve the payees, pick an end date.</p>
+    </article>
+    <article>
+      <div class="pic">
+        <div class="ui rec">
+          <span class="ok"><svg><use href="#check"/></svg></span>
+          <b>0.02 WUSDT</b><small>Paid to Web search</small>
+          <p><span>From</span><span>Research agent</span></p>
+          <p><span>Receipt</span><code>#1042</code></p>
+        </div>
+      </div>
+      <h3>Let your agent pay</h3>
+      <p>Money goes straight to the provider, with an on-chain receipt.</p>
+    </article>
+  </div>
+
+  <div class="two">
+    <article>
+      <div><h3>Pay per call</h3><p>One payment, one receipt. For larger, occasional purchases.</p></div>
+      <div class="wire" aria-hidden="true"><span><svg><use href="#bot"/></svg></span><i></i><span><svg><use href="#search"/></svg></span></div>
+    </article>
+    <article>
+      <div><h3>Or open a tab</h3><p>The provider draws as your agent calls. Unused money comes back.</p></div>
+      <div class="meter" aria-hidden="true"></div>
+    </article>
+  </div>
+</section>
+
+<section class="dark dev" id="developers">
+  <div class="wrap">
+    <div class="dev-say">
+      <h2>A few lines of TypeScript</h2>
+      <ul>
+        <li><svg><use href="#check"/></svg>Dry runs every payment before signing</li>
+        <li><svg><use href="#check"/></svg>Retries that never pay twice</li>
+        <li><svg><use href="#check"/></svg>Typed errors for every refusal</li>
+      </ul>
+      <p class="links">
+        <a href="https://github.com/Onasachi/Uzoza/tree/main/sdk#readme">Read the docs<svg><use href="#arrow"/></svg></a>
+        <a href="https://www.npmjs.com/package/uzoza-sdk">npm<svg><use href="#arrow"/></svg></a>
+      </p>
+    </div>
+    <div class="editor">
+      <div class="bar-top">
+        <div role="tablist" aria-label="Code examples">
+          <button role="tab" id="t1" aria-controls="p1" aria-selected="true">Connect</button>
+          <button role="tab" id="t2" aria-controls="p2" aria-selected="false" tabindex="-1">Set budget</button>
+          <button role="tab" id="t3" aria-controls="p3" aria-selected="false" tabindex="-1">Pay</button>
+          <button role="tab" id="t4" aria-controls="p4" aria-selected="false" tabindex="-1">Get paid</button>
+        </div>
+        <button class="copy" type="button" data-copy-pane aria-label="Copy code"><svg><use href="#copy"/></svg></button>
+      </div>
+<pre role="tabpanel" id="p1" aria-labelledby="t1" tabindex="0"><code>// npm install uzoza-sdk
+import { Uzoza, PROGRAM_IDS, parseVara, callRef } from 'uzoza-sdk';
+
+const rail = await Uzoza.connect({
+  programId: PROGRAM_IDS.mainnet,
+});</code></pre>
+<pre role="tabpanel" id="p2" aria-labelledby="t2" tabindex="0" hidden><code>const { result: vaultId } =
+  await rail.createVault(owner, parseVara('20'));
+
+await rail.grant(owner, vaultId, agentAddress, {
+  perPaymentCap: parseVara('2'),
+  periodCap: parseVara('5'),
+  periodBlocks: 28_800, // a day
+  lifetimeCap: parseVara('20'),
+  expiresAt: (await rail.blockNumber()) + 201_600, // a week
+  payees: [searchApi, translator],
+});</code></pre>
+<pre role="tabpanel" id="p3" aria-labelledby="t3" tabindex="0" hidden><code>const ref = callRef(requestId);
+
+const { outcome } = await rail.payOnce(agent, {
+  vaultId,
+  payee: searchApi,
+  amount: parseVara('2'),
+  callRef: ref,
+});</code></pre>
+<pre role="tabpanel" id="p4" aria-labelledby="t4" tabindex="0" hidden><code>const receipt = await rail.verifyPayment({
+  vaultId,
+  callRef: ref,
+  payee: myAddress,
+  asset: 'VARA',
+  minAmount: parseVara('2'),
+});
+
+if (!receipt) return res.status(402).end();</code></pre>
+    </div>
+  </div>
+</section>
+
+<section class="wrap sec safe" id="security">
+  <h2>Your money stays yours.<br><em>We can’t touch it.</em></h2>
+  <ul>
+    <li><svg><use href="#wallet"/></svg><h3>Only you withdraw</h3><p>No admin key can move, freeze or redirect a vault.</p></li>
+    <li><svg><use href="#key"/></svg><h3>Keys with limits</h3><p>A stolen agent key can’t spend past your caps or pay anyone new.</p></li>
+    <li><svg><use href="#exit"/></svg><h3>Always an exit</h3><p>Withdrawals stay open, even when payments are paused.</p></li>
+    <li><svg><use href="#lock"/></svg><h3>Nothing to upgrade</h3><p>The program can’t be changed after launch. The code is open.</p></li>
+  </ul>
+</section>
+</main>
+
+<footer class="dark">
+  <div class="wrap end">
+    <h2>Give your agent a budget</h2>
+    <div class="cta">
+      <button class="btn mint" type="button" data-copy="npm install uzoza-sdk"><code>npm install uzoza-sdk</code><svg><use href="#copy"/></svg></button>
+      <a class="btn ghost" href="https://github.com/Onasachi/Uzoza"><svg><use href="#github"/></svg>GitHub</a>
+    </div>
+  </div>
+  <div class="wrap foot">
+    <p class="beta"><svg><use href="#warn"/></svg>Beta. Vaults are capped at 15,000 VARA, 5 WUSDT or 5 WUSDC. Deposit through the SDK only: VARA sent straight to the program can’t be recovered. Stablecoins also rely on the Vara bridge, which can pause or burn them.</p>
+    <button type="button" class="addr" data-copy="0x355515b855d3c10af36ea28556ed936f0deb2caf6c8033c5352fccfdcee46039" aria-label="Copy the mainnet program address">Mainnet program <code>0x3555…6039</code><svg><use href="#copy"/></svg></button>
+  </div>
+</footer>
+
+<p id="said" class="sr" role="status"></p>
+<script src="main.js?v=20"></script>
+</body>
+</html>
